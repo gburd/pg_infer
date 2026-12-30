@@ -98,7 +98,7 @@ weights are resident at a time. The rest stays on disk until touched.
 
 ## Features
 
-- **Extract** from safetensors, GGUF, or MLX models (streaming — no full model load)
+- **Extract** from safetensors or MLX models (streaming — no full model load)
 - **Gate KNN** via BLAS matmul, Q4 matvec (CPU/Metal/CUDA), or HNSW approximate search
 - **Walk** across all layers with down-meta annotation
 - **Readonly base** — base vindex files are never modified after extraction
@@ -140,7 +140,6 @@ infer-vindex/src/
 │   ├── walk.rs                 Feature-major down/up vectors, interleaved, Q4
 │   ├── attn.rs                 Attention weight loaders (Q8, Q4_K, Q4)
 │   ├── lm_head.rs              LM-head loaders + KNN (f32 + Q4)
-│   ├── hnsw.rs                 HNSW graph index (random projection, exact rescoring)
 │   ├── mutate.rs               set/delete features, save to disk
 │   ├── router.rs               MoE expert router
 │   └── residency.rs            Adaptive layer pinning (memory budget → performance)
@@ -241,8 +240,6 @@ pipeline), use `infer-inference::forward::memit`.
 | gate.rs | Adaptive KNN (pinned → Q4 → f32) | Any ComputeBackend |
 | gate.rs | Gate walk (gemv) | CPU BLAS |
 | gate.rs | Batch gate scores (matmul_transb) | CPU BLAS |
-| hnsw.rs | Random projection (matmul) | CPU BLAS |
-| hnsw.rs | Dot product (graph traversal) | CPU BLAS |
 | walk.rs | LM head KNN (matmul_transb) | CPU BLAS |
 | kmeans.rs | Similarity matrix (matmul_transb) | CPU BLAS |
 | router.rs | MoE routing (matmul) | CPU BLAS |
@@ -500,7 +497,6 @@ pinned layers skip PCIe transfers and the gradient steepens.
 | [docs/adr/003](docs/adr/003-mmap-zero-copy.md) | Mmap zero-copy architecture |
 | [docs/adr/004](docs/adr/004-three-storage-tiers.md) | Three-tier weight storage (f32, Q8, Q4_K) |
 | [docs/adr/005](docs/adr/005-patch-overlay.md) | Patch overlay for editable knowledge |
-| [docs/adr/006](docs/adr/006-hnsw-index.md) | HNSW graph index for sub-linear KNN |
 | [docs/adr/007](docs/adr/007-interleaved-layout.md) | Interleaved weight layout (TLB optimization) |
 | [docs/adr/008](docs/adr/008-quantizer-source-of-truth.md) | Single source of truth for quantizers |
 

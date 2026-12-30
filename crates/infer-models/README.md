@@ -65,7 +65,7 @@ Every method has a sensible default. New architectures only override what differ
 ```rust
 use infer_models::load_model_dir;
 
-// Auto-detects format: safetensors or GGUF
+// Auto-detects format: safetensors
 let weights = load_model_dir("/path/to/model")?;
 
 // Access tensors
@@ -85,7 +85,6 @@ let freed = weights.drop_ffn_weights();
 | Format | Source | Handling |
 |--------|--------|----------|
 | **Safetensors** | HuggingFace | mmap + dtype conversion (f16/bf16 → f32), prefix stripping |
-| **GGUF** | llama.cpp | Parse + dequantize (Q4_0, Q4_1, Q8_0, F16, BF16 → f32) |
 
 ### HuggingFace Cache Resolution
 
@@ -96,7 +95,7 @@ let freed = weights.drop_ffn_weights();
 | Module | Formats | Purpose |
 |--------|---------|---------|
 | `quant::half` | f16, bf16 | IEEE 754 half-precision encode/decode |
-| `quant::ggml` | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | GGML block quantization (32-element blocks) |
+| `quant::ggml` | Q4_0, Q4_K, Q6_K | GGML block quantization |
 | `quant::mxfp4` | MXFP4 + e8m0 | Microscaling 4-bit (GPT-OSS/OpenAI packed experts) |
 
 These handle data format encoding/decoding only. Compute operations (GPU matvec, shader dispatch) are in `infer-compute`.
@@ -142,14 +141,13 @@ src/
     generic.rs        Fallback for unknown models
 
   loading/
-    mod.rs            Format routing (safetensors vs GGUF)
+    mod.rs            Format routing (safetensors)
     safetensors.rs    mmap + dtype conversion + HF cache resolution
-    gguf.rs           GGUF parser + dequantization
 
   quant/
     mod.rs            Module declarations
     half.rs           f16/bf16 encode/decode
-    ggml.rs           Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 block quantization
+    ggml.rs           Q4_0/Q4_K/Q6_K block quantization
     mxfp4.rs          MXFP4 + e8m0 scale dequantization
 
 tests/

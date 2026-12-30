@@ -421,25 +421,6 @@ fn main() {
         edge.source
     );
 
-    // ── 13. GGUF key normalization ──
-    section("13. GGUF key normalization");
-    let keys = [
-        ("blk.0.attn_q.weight", "layers.0.self_attn.q_proj.weight"),
-        ("blk.15.ffn_gate.weight", "layers.15.mlp.gate_proj.weight"),
-        ("token_embd.weight", "embed_tokens.weight"),
-        ("output.weight", "lm_head.weight"),
-        ("blk.3.ffn_down.weight", "layers.3.mlp.down_proj.weight"),
-    ];
-    for (gguf_key, expected) in &keys {
-        let normalized = infer_models::loading::gguf::normalize_gguf_key(gguf_key);
-        let status = if normalized == *expected {
-            "OK"
-        } else {
-            "MISMATCH"
-        };
-        println!("  {} → {} ({})", gguf_key, normalized, status);
-    }
-
     // ── 14. Vindexfile parsing ──
     section("14. Vindexfile parsing");
     let vf_str = r#"
@@ -536,21 +517,10 @@ STAGE edge
     // GGML Q4_0
     let mut q4_block = vec![0x00u8, 0x3C]; // scale=1.0
     q4_block.extend_from_slice(&[0x19; 16]); // lo=9-8=1, hi=1-8=-7
-    let q4_result = infer_models::quant::ggml::dequantize(&q4_block, 2, 32).unwrap();
+    let q4_result = infer_models::quant::ggml::dequantize_q4_0(&q4_block, 32).unwrap();
     println!(
         "  GGML Q4_0: scale=1.0, quant=0x19 → [{:.1}, {:.1}, ...] (32 values) ✓",
         q4_result[0], q4_result[1]
-    );
-
-    // GGML Q8_0
-    let mut q8_block = vec![0x00u8, 0x3C]; // scale=1.0
-    q8_block.push(42);
-    q8_block.push(0xD6u8); // 42, -42 as i8
-    q8_block.extend_from_slice(&[0u8; 30]);
-    let q8_result = infer_models::quant::ggml::dequantize(&q8_block, 6, 32).unwrap();
-    println!(
-        "  GGML Q8_0: scale=1.0, quants=[42,-42,...] → [{:.1}, {:.1}, ...] ✓",
-        q8_result[0], q8_result[1]
     );
 
     // MXFP4
@@ -572,17 +542,7 @@ STAGE edge
     }
     println!("✓");
 
-    // Type info
-    println!(
-        "  GGML types: F32={}, F16={}, Q4_0={}, Q8_0={}",
-        infer_models::quant::ggml::type_name(0),
-        infer_models::quant::ggml::type_name(1),
-        infer_models::quant::ggml::type_name(2),
-        infer_models::quant::ggml::type_name(6)
-    );
-    println!("  Supported: f16, bf16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, MXFP4");
-
-    println!("\n=== Done ({} features demonstrated) ===", 16);
+    println!("\n=== Done ({} features demonstrated) ===", 15);
 }
 
 // ── Helpers ──

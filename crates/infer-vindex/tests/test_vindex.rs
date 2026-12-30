@@ -2231,55 +2231,6 @@ fn extract_with_patches_bake_down() {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// GGUF tests
-// ═══════════════════════════════════════════════════════════════
-
-#[test]
-fn gguf_key_normalization() {
-    let key = infer_models::loading::gguf::normalize_gguf_key("blk.5.attn_q.weight");
-    assert_eq!(key, "layers.5.self_attn.q_proj.weight");
-
-    let key = infer_models::loading::gguf::normalize_gguf_key("blk.0.ffn_gate.weight");
-    assert_eq!(key, "layers.0.mlp.gate_proj.weight");
-
-    let key = infer_models::loading::gguf::normalize_gguf_key("token_embd.weight");
-    assert_eq!(key, "embed_tokens.weight");
-
-    let key = infer_models::loading::gguf::normalize_gguf_key("output.weight");
-    assert_eq!(key, "lm_head.weight");
-}
-
-#[test]
-fn gguf_config_from_metadata() {
-    use infer_models::loading::gguf::{GgufFile, GgufValue};
-    let gguf = GgufFile {
-        metadata: {
-            let mut m = std::collections::HashMap::new();
-            m.insert(
-                "general.architecture".into(),
-                GgufValue::String("llama".into()),
-            );
-            m.insert("llama.embedding_length".into(), GgufValue::U32(4096));
-            m.insert("llama.block_count".into(), GgufValue::U32(32));
-            m.insert("llama.feed_forward_length".into(), GgufValue::U32(11008));
-            m.insert("llama.attention.head_count".into(), GgufValue::U32(32));
-            m.insert("llama.attention.head_count_kv".into(), GgufValue::U32(32));
-            m.insert("llama.attention.key_length".into(), GgufValue::U32(128));
-            m.insert("llama.rope.freq_base".into(), GgufValue::F32(10000.0));
-            m
-        },
-        tensor_infos: vec![],
-        data_offset: 0,
-        path: std::path::PathBuf::new(),
-    };
-    let config = gguf.to_config_json();
-    assert_eq!(config["model_type"], "llama");
-    assert_eq!(config["hidden_size"], 4096);
-    assert_eq!(config["num_hidden_layers"], 32);
-    assert_eq!(config["intermediate_size"], 11008);
-}
-
-// ═══════════════════════════════════════════════════════════════
 // PatchedVindex insert/delete/gate_knn tests
 // ═══════════════════════════════════════════════════════════════
 
