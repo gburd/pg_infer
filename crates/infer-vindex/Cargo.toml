@@ -24,9 +24,6 @@ rayon = "1.10"
 # Tokenizer (for embeddings loading + token resolution)
 tokenizers = "0.21"
 
-# Per-expert SVD summarization for MoE models
-rand = "0.8"
-
 # Checksums
 sha2 = "0.10"
 
@@ -48,7 +45,6 @@ reqwest = { version = "0.12", features = ["blocking", "json"] }
 [features]
 default = []
 metal = ["infer-compute/metal"]
-moe-svd = []
 
 [dev-dependencies]
 criterion = "0.5"
