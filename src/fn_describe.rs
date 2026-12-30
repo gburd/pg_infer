@@ -28,7 +28,7 @@ use crate::registry;
 #[pg_extern(stable, parallel_safe)]
 #[tracing::instrument(skip_all, fields(entity = entity, model = model.unwrap_or("default")))]
 fn describe(
-    entity: &str,
+    entity: Option<&str>,
     model: default!(Option<&str>, "NULL"),
     threshold: default!(Option<f64>, "NULL"),
 ) -> Result<
@@ -43,6 +43,9 @@ fn describe(
     >,
     Box<dyn std::error::Error>,
 > {
+    let Some(entity) = entity else {
+        return Ok(TableIterator::new(Vec::new()));
+    };
     let model_name = registry::resolve_model_name(model)?;
 
     let rows = registry::with_backend(&model_name, |backend| {
@@ -63,6 +66,8 @@ pub(crate) fn mmap_describe(
     entity: &str,
     explicit_threshold: Option<f64>,
 ) -> Result<Vec<crate::backend::Edge>, PgInferError> {
+    // Once per entity, so describe_many() can be cancelled between them.
+    crate::interrupt::raise_if_pending();
     let entity_lower = entity.to_lowercase();
 
     // 1. Build query vector using the shared embedding strategy (mean-pool
@@ -292,32 +297,22 @@ pub(crate) fn mmap_describe_layers(
     Ok(results)
 }
 
-/// Resolve the effective gate threshold from (in priority order):
-/// 1. Explicit function parameter (if > 0)
-/// 2. `infer.gate_threshold` GUC (if > 0)
-/// 3. Adaptive: `max_score × 0.1` computed from the query's actual hits
+/// The threshold a caller fixed, by argument or else by
+/// `infer.gate_threshold`.  `None` means adaptive.
+pub(crate) fn fixed_threshold(explicit: Option<f64>) -> Option<f32> {
+    explicit
+        .filter(|t| *t > 0.0)
+        .or_else(|| Some(gucs::GATE_THRESHOLD.get()).filter(|t| *t > 0.0))
+        .map(|t| t as f32)
+}
+
+/// The adaptive threshold: a tenth of the best score.
+pub(crate) fn adaptive_threshold(scores: impl Iterator<Item = f32>) -> f32 {
+    scores.fold(0.0, f32::max) * 0.1
+}
+
 fn resolve_threshold(explicit: Option<f64>, hits: &[(usize, usize, f32)]) -> f32 {
-    // Explicit parameter takes priority.
-    if let Some(t) = explicit {
-        if t > 0.0 {
-            return t as f32;
-        }
-    }
-
-    // GUC fallback.
-    let guc_val = gucs::GATE_THRESHOLD.get();
-    if guc_val > 0.0 {
-        return guc_val as f32;
-    }
-
-    // Adaptive: 10% of the maximum observed score.
-    let max_score = hits.iter().map(|&(_, _, s)| s).fold(0.0_f32, f32::max);
-
-    if max_score > 0.0 {
-        max_score * 0.1
-    } else {
-        0.0
-    }
+    fixed_threshold(explicit).unwrap_or_else(|| adaptive_threshold(hits.iter().map(|h| h.2)))
 }
 
 /// Describe many entities in one call, pipelined.
@@ -352,7 +347,7 @@ fn resolve_threshold(explicit: Option<f64>, hits: &[(usize, usize, f32)]) -> f32
 #[pg_extern(stable, parallel_safe)]
 #[tracing::instrument(skip_all, fields(n = entities.len(), model = model.unwrap_or("default")))]
 fn describe_many(
-    entities: Vec<String>,
+    entities: Vec<Option<String>>,
     model: default!(Option<&str>, "NULL"),
     threshold: default!(Option<f64>, "NULL"),
 ) -> Result<
@@ -368,6 +363,7 @@ fn describe_many(
     >,
     Box<dyn std::error::Error>,
 > {
+    let entities: Vec<String> = entities.into_iter().flatten().collect();
     if entities.is_empty() {
         return Ok(TableIterator::new(Vec::new()));
     }

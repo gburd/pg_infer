@@ -31,7 +31,7 @@ fn infer(
     Box<dyn std::error::Error>,
 > {
     let model_name = registry::resolve_model_name(model)?;
-    let top_k = top.unwrap_or(5) as usize;
+    let top_k = crate::helpers::row_limit(top, 5)?;
 
     let rows = registry::with_backend(&model_name, |backend| {
         let preds = backend.infer(prompt, top_k)?;

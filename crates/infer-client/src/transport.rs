@@ -44,6 +44,7 @@ use hyper::{Request, Response};
 use hyper_util::client::legacy::Client as HyperClient;
 #[cfg(unix)]
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::Client as ReqwestClient;
 use serde::de::DeserializeOwned;
 #[cfg(unix)]
@@ -55,6 +56,11 @@ use tower_service::Service;
 /// Maximum request body size the client will build.  64 MiB matches
 /// larql-server's `REQUEST_BODY_LIMIT_BYTES`.
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Requests of one batch in flight at a time.  Matches the idle pool, so a
+/// large batch reuses its connections; without a bound, a batch opened one
+/// connection per item.
+const MAX_BATCH_IN_FLIGHT: usize = 16;
 
 // ── CancelToken ───────────────────────────────────────────────────────────────
 
@@ -168,6 +174,7 @@ enum Transport {
     #[cfg(unix)]
     Uds {
         client: HyperClient<UdsConnector, Full<Bytes>>,
+        auth: Option<HeaderValue>,
         /// Socket path, kept for logging.
         _path: PathBuf,
     },
@@ -243,14 +250,24 @@ impl CancellableClient {
     ///
     /// Spawns one OS thread owning a current-thread tokio runtime.
     pub fn connect(base_url: impl Into<String>, timeout: Duration) -> Result<Self, ClientError> {
+        Self::connect_with_key(base_url, None, timeout)
+    }
+
+    /// [`Self::connect`], sending `api_key` as a bearer token on every request.
+    pub fn connect_with_key(
+        base_url: impl Into<String>,
+        api_key: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, ClientError> {
         let base_url_raw = base_url.into();
+        let auth = api_key.map(bearer_header).transpose()?;
         let (scheme, normalized, transport_init) = classify(&base_url_raw)?;
 
         let (tx, rx) = sync_channel::<Cmd>(8);
 
         let thread = std::thread::Builder::new()
             .name("infer-client-rt".into())
-            .spawn(move || runtime_thread(rx, transport_init, timeout))
+            .spawn(move || runtime_thread(rx, transport_init, auth, timeout))
             .map_err(|e| ClientError::Runtime(format!("spawn thread: {e}")))?;
 
         Ok(Self {
@@ -309,9 +326,8 @@ impl CancellableClient {
         self.run(Method::Post, path, Some(body), cancel, tick)
     }
 
-    /// Run a batch of requests concurrently on the runtime thread.  All
-    /// futures are submitted to a single `tokio::join_all`, so they run
-    /// in parallel (multiplexed over HTTP/2 on the HTTP transport, or
+    /// Run a batch of requests concurrently on the runtime thread, at most
+    /// `MAX_BATCH_IN_FLIGHT` at a time (multiplexed over HTTP/2 on the HTTP transport, or
     /// over a pool of Unix-socket connections on UDS).
     ///
     /// Returns one result per input item, in order.  A failure in one
@@ -433,6 +449,13 @@ impl CancellableClient {
     }
 }
 
+fn bearer_header(key: &str) -> Result<HeaderValue, ClientError> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {key}"))
+        .map_err(|_| ClientError::Transport("API key has characters HTTP cannot carry".into()))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
 fn no_tick() -> Result<(), ClientError> {
     Ok(())
 }
@@ -518,7 +541,12 @@ fn classify(raw: &str) -> Result<(Scheme, String, TransportInit), ClientError> {
 
 // ── Runtime thread ────────────────────────────────────────────────────────────
 
-fn runtime_thread(rx: std::sync::mpsc::Receiver<Cmd>, init: TransportInit, timeout: Duration) {
+fn runtime_thread(
+    rx: std::sync::mpsc::Receiver<Cmd>,
+    init: TransportInit,
+    auth: Option<HeaderValue>,
+    timeout: Duration,
+) {
     let runtime = match Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -527,7 +555,7 @@ fn runtime_thread(rx: std::sync::mpsc::Receiver<Cmd>, init: TransportInit, timeo
         }
     };
 
-    let transport = match build_transport(init, timeout) {
+    let transport = match build_transport(init, auth, timeout) {
         Ok(t) => t,
         Err(e) => {
             tracing::error!("infer-client: failed to build transport: {e:?}");
@@ -543,7 +571,9 @@ fn runtime_thread(rx: std::sync::mpsc::Receiver<Cmd>, init: TransportInit, timeo
                     let result = match &transport {
                         Transport::Http { client, base } => execute_http(client, base, &job).await,
                         #[cfg(unix)]
-                        Transport::Uds { client, .. } => execute_uds(client, &job, timeout).await,
+                        Transport::Uds { client, auth, .. } => {
+                            execute_uds(client, auth.as_ref(), &job, timeout).await
+                        }
                     };
                     let _ = job.reply.send(result);
                 });
@@ -553,6 +583,8 @@ fn runtime_thread(rx: std::sync::mpsc::Receiver<Cmd>, init: TransportInit, timeo
                     // Capture &transport in a local so each future grabs a
                     // reference (Copy), not the transport itself.
                     let transport_ref = &transport;
+                    let in_flight = tokio::sync::Semaphore::new(MAX_BATCH_IN_FLIGHT);
+                    let in_flight = &in_flight;
                     let mut futures = Vec::with_capacity(batch.items.len());
                     for item in &batch.items {
                         let item_url = item.url.clone();
@@ -560,6 +592,8 @@ fn runtime_thread(rx: std::sync::mpsc::Receiver<Cmd>, init: TransportInit, timeo
                         let item_method = item.method;
                         let item_cancel = batch.cancel.clone();
                         let fut = async move {
+                            // Never closed, so this cannot fail.
+                            let _permit = in_flight.acquire().await;
                             let job = RequestJob {
                                 url: item_url,
                                 body: item_body,
@@ -572,8 +606,8 @@ fn runtime_thread(rx: std::sync::mpsc::Receiver<Cmd>, init: TransportInit, timeo
                                     execute_http(client, base, &job).await
                                 }
                                 #[cfg(unix)]
-                                Transport::Uds { client, .. } => {
-                                    execute_uds(client, &job, timeout).await
+                                Transport::Uds { client, auth, .. } => {
+                                    execute_uds(client, auth.as_ref(), &job, timeout).await
                                 }
                             }
                         };
@@ -640,15 +674,24 @@ where
     out.into_iter().map(|v| v.expect("slot filled")).collect()
 }
 
-fn build_transport(init: TransportInit, timeout: Duration) -> Result<Transport, ClientError> {
+fn build_transport(
+    init: TransportInit,
+    auth: Option<HeaderValue>,
+    timeout: Duration,
+) -> Result<Transport, ClientError> {
     match init {
         TransportInit::Http { base } => {
+            let mut headers = HeaderMap::new();
+            if let Some(auth) = auth {
+                headers.insert(AUTHORIZATION, auth);
+            }
             let client = ReqwestClient::builder()
+                .default_headers(headers)
                 .timeout(timeout)
                 .connect_timeout(Duration::from_secs(5))
                 .tcp_keepalive(Duration::from_secs(30))
                 .pool_idle_timeout(Duration::from_secs(90))
-                .pool_max_idle_per_host(16)
+                .pool_max_idle_per_host(MAX_BATCH_IN_FLIGHT)
                 // Let ALPN decide HTTP version.  HTTP/2 prior-knowledge
                 // is a TLS-only optimisation; on cleartext loopback it
                 // breaks plain HTTP/1.1 servers.
@@ -661,10 +704,11 @@ fn build_transport(init: TransportInit, timeout: Duration) -> Result<Transport, 
             let connector = UdsConnector { path: path.clone() };
             let client = HyperClient::builder(TokioExecutor::new())
                 .pool_idle_timeout(Duration::from_secs(90))
-                .pool_max_idle_per_host(16)
+                .pool_max_idle_per_host(MAX_BATCH_IN_FLIGHT)
                 .build::<_, Full<Bytes>>(connector);
             Ok(Transport::Uds {
                 client,
+                auth,
                 _path: path,
             })
         }
@@ -719,6 +763,7 @@ async fn execute_http(
 #[cfg(unix)]
 async fn execute_uds(
     client: &HyperClient<UdsConnector, Full<Bytes>>,
+    auth: Option<&HeaderValue>,
     job: &RequestJob,
     timeout: Duration,
 ) -> Result<Vec<u8>, ClientError> {
@@ -746,6 +791,9 @@ async fn execute_uds(
         .method(method_str)
         .uri(uri)
         .header("host", "larql-uds");
+    if let Some(auth) = auth {
+        req_builder = req_builder.header(AUTHORIZATION, auth);
+    }
     if matches!(job.method, Method::Post) && !body_bytes.is_empty() {
         req_builder = req_builder.header("content-type", "application/json");
     }

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use ndarray::Array1;
 use pgrx::prelude::*;
 
@@ -42,17 +44,18 @@ use crate::registry;
 ///     WHERE similar_to(category, 'AI') > 15.0;
 /// ```
 #[pg_extern(stable, parallel_safe)]
-#[tracing::instrument(skip_all, fields(a = a, b = b, model = model.unwrap_or("default")))]
+#[tracing::instrument(skip_all, fields(model = model.unwrap_or("default")))]
 fn similar_to(
-    a: &str,
-    b: &str,
+    a: Option<&str>,
+    b: Option<&str>,
     model: default!(Option<&str>, "NULL"),
-) -> Result<f64, Box<dyn std::error::Error>> {
+) -> Result<Option<f64>, Box<dyn std::error::Error>> {
+    let (Some(a), Some(b)) = (a, b) else {
+        return Ok(None);
+    };
     let model_name = registry::resolve_model_name(model)?;
-
     let score = registry::with_backend(&model_name, |backend| backend.similar_to(a, b))?;
-
-    Ok(score)
+    Ok(Some(score))
 }
 
 /// Bulk variant of [`similar_to`]: returns one score per candidate.
@@ -60,8 +63,8 @@ fn similar_to(
 /// On the remote backend, all walks are issued in a single concurrent
 /// batch (one HTTP/2 multiplexed round-trip or one UDS fan-out), so a
 /// 20-candidate ranking is one network wait instead of 20.  The mmap
-/// backend falls back to a trivial loop — there's nothing to overlap
-/// when the data is in-process.
+/// backend scans the model once for the query and once per candidate, half
+/// the work of calling [`similar_to`] for each.
 ///
 /// ```sql
 /// SELECT id, score
@@ -114,186 +117,70 @@ fn similar_to_many(
     Ok(out)
 }
 
-/// Compute the similarity score between two texts.
-///
-/// Algorithm:
-/// 1. Embed both texts (average token embeddings, scaled).
-/// 2. For each layer (optionally sampled), compute gate_knn for both embeddings.
-/// 3. Find features that appear in both top-K sets.
-/// 4. Return the maximum shared gate score.
-///
-/// Performance optimizations:
-/// - Layer sampling: When `infer.similarity_max_layers` is set, sample evenly
-///   across layers instead of querying all (3x+ speedup).
-/// - Parallel processing: When `infer.parallel_similarity` is true, query
-///   layers in parallel using Rayon (4-8x speedup on multi-core).
-pub(crate) fn similar_to_impl(
+/// Gate features kept per layer when comparing two texts.
+const SIMILARITY_TOP_K: usize = 50;
+
+/// What one text activates: its embedding, and its strongest gate features at
+/// each compared layer.
+pub(crate) struct Activations {
+    embedding: Array1<f32>,
+    layers: Vec<HashMap<usize, f32>>,
+}
+
+/// Scan the model for one text.  This is the expensive half of a comparison,
+/// so a caller scoring many texts against one query scans the query once.
+pub(crate) fn activations(
     handle: &registry::ModelHandle,
-    a: &str,
-    b: &str,
-) -> Result<f64, PgInferError> {
-    let embed_a = embed_text(handle, a)?;
-    let embed_b = embed_text(handle, b)?;
-
-    // Compute cosine similarity between the averaged embeddings as a
-    // baseline, then boost with shared gate activations.
-    let cosine = cosine_similarity(&embed_a, &embed_b);
-
-    // Walk layers looking for shared feature activations.
-    let top_k = 50_usize;
+    text: &str,
+) -> Result<Activations, PgInferError> {
+    // Once per text, so similar_to_many() can be cancelled between candidates.
+    crate::interrupt::raise_if_pending();
+    let embedding = embed_text(handle, text)?;
     let num_layers = handle.config.num_layers;
-
-    // Determine which layers to query (all vs. sampled).
     let max_layers = crate::gucs::similarity_max_layers();
-    let layers_to_query: Vec<usize> = if max_layers > 0 && num_layers > max_layers {
-        // Sample evenly across layers
+    let sampled: Vec<usize> = if max_layers > 0 && num_layers > max_layers {
         let step = num_layers / max_layers;
         (0..num_layers).step_by(step).take(max_layers).collect()
     } else {
-        // Query all layers
         (0..num_layers).collect()
     };
 
-    // Compute max shared score across layers (parallel or sequential).
-    let max_shared_score: f32 = if crate::gucs::parallel_similarity() {
-        // Parallel processing with Rayon
+    let scan = |&layer: &usize| -> HashMap<usize, f32> {
+        handle
+            .gate_knn(layer, &embedding, SIMILARITY_TOP_K)
+            .into_iter()
+            .collect()
+    };
+    let layers = if crate::gucs::parallel_similarity() {
         use rayon::prelude::*;
-        layers_to_query
-            .par_iter()
-            .map(|&layer| compute_layer_similarity(handle, layer, &embed_a, &embed_b, top_k))
-            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .unwrap_or(0.0)
+        sampled.par_iter().map(scan).collect()
     } else {
-        // Sequential processing
-        let mut max = 0.0;
-        for &layer in &layers_to_query {
-            let score = compute_layer_similarity(handle, layer, &embed_a, &embed_b, top_k);
-            if score > max {
-                max = score;
-            }
-        }
-        max
+        sampled.iter().map(scan).collect()
     };
-
-    // The two branches answer different questions, and the old `cosine * 10`
-    // let the weaker answer outrank the stronger one.  A shared gate feature
-    // means the model's own learned features connect these two texts; a bare
-    // cosine means they did not, and the raw embeddings merely point a
-    // similar way.  The second is strictly weaker evidence, but at x10 a
-    // cosine of 0.95 scored 9.5 and beat a real-but-weak gate activation of
-    // 3.0.  Which branch fired, rather than how similar the texts were,
-    // decided the ranking.
-    //
-    // So the fallback now lands in a band strictly below every value the gate
-    // branch can produce.  Gate scores are > 0 by construction (the branch
-    // only fires when `max_shared_score` exceeds zero), and `cosine - 1.0` is
-    // in [-2, 0], so the two can never interleave while cosine ordering is
-    // preserved inside the fallback band.
-    //
-    // NB: the gate branch is byte-for-byte unchanged, so thresholds already
-    // tuned against it (`WHERE similar_to(...) > 15.0`) keep their meaning.
-    // Only the no-shared-feature case moves, and it moves from a misleading
-    // positive number to a clearly-weaker negative one.
-    let score = if max_shared_score > 0.0 {
-        max_shared_score as f64
-    } else {
-        cosine - 1.0
-    };
-
-    Ok(score)
+    Ok(Activations { embedding, layers })
 }
 
-/// Compute similarity score for a single layer.
+/// The strongest gate feature both texts activate, or `cosine - 1.0` when they
+/// share none.
 ///
-/// Finds overlapping features between the two embeddings' top-K activations
-/// and returns the maximum shared score.
-fn compute_layer_similarity(
-    handle: &registry::ModelHandle,
-    layer: usize,
-    embed_a: &Array1<f32>,
-    embed_b: &Array1<f32>,
-    top_k: usize,
-) -> f32 {
-    let hits_a = handle.gate_knn(layer, embed_a, top_k);
-    let hits_b = handle.gate_knn(layer, embed_b, top_k);
-
-    // Build a set of feature indices activated by B.
-    let set_b: std::collections::HashSet<usize> = hits_b.iter().map(|&(idx, _)| idx).collect();
-
-    // Find overlapping features and return the maximum shared score.
-    let mut max_shared = 0.0f32;
-    for &(idx, score_a) in &hits_a {
-        if set_b.contains(&idx) {
-            if let Some(&(_, score_b)) = hits_b.iter().find(|&&(i, _)| i == idx) {
-                let shared = score_a.min(score_b);
-                if shared > max_shared {
-                    max_shared = shared;
-                }
+/// A shared feature means the model's own learned features connect the texts;
+/// a bare cosine only says their raw embeddings point a similar way, which is
+/// weaker evidence.  Gate scores here are above zero and `cosine - 1.0` is in
+/// [-2, 0], so the two bands never interleave.
+pub(crate) fn compare(a: &Activations, b: &Activations) -> f64 {
+    let mut strongest = 0.0f32;
+    for (layer_a, layer_b) in a.layers.iter().zip(&b.layers) {
+        for (feature, score_a) in layer_a {
+            if let Some(score_b) = layer_b.get(feature) {
+                strongest = strongest.max(score_a.min(*score_b));
             }
         }
     }
-    max_shared
-}
-
-/// Pre-compute gate_knn results for a query embedding across all layers.
-///
-/// Returns a `Vec` indexed by layer, where each element is a `HashMap`
-/// mapping feature index → gate score.  Retained for reuse when Phase C
-/// introduces the remote backend — it halves gate_knn traffic for the
-/// query side of a table scan.
-#[allow(dead_code)]
-pub(crate) fn precompute_query_gates(
-    handle: &registry::ModelHandle,
-    query_embedding: &Array1<f32>,
-    top_k: usize,
-) -> Vec<std::collections::HashMap<usize, f32>> {
-    (0..handle.config.num_layers)
-        .map(|layer| {
-            handle
-                .gate_knn(layer, query_embedding, top_k)
-                .into_iter()
-                .collect::<std::collections::HashMap<usize, f32>>()
-        })
-        .collect()
-}
-
-/// Compute similarity using pre-computed query gate results.
-///
-/// Same algorithm as `similar_to_impl` but avoids calling `gate_knn` for
-/// the query side — the caller provides the pre-computed results.  This
-/// halves the gate_knn calls during table scans.  Retained for Phase C.
-#[allow(dead_code)]
-pub(crate) fn similar_to_with_precomputed(
-    handle: &registry::ModelHandle,
-    col_text: &str,
-    query_embedding: &Array1<f32>,
-    query_gates: &[std::collections::HashMap<usize, f32>],
-) -> Result<f64, PgInferError> {
-    let embed_col = embed_text(handle, col_text)?;
-    let cosine = cosine_similarity(&embed_col, query_embedding);
-
-    let top_k = 50_usize;
-    let mut max_shared_score: f32 = 0.0;
-
-    for (layer, q_gates) in query_gates.iter().enumerate() {
-        let hits_col = handle.gate_knn(layer, &embed_col, top_k);
-
-        for &(idx, score_col) in &hits_col {
-            if let Some(&score_q) = q_gates.get(&idx) {
-                let shared = score_col.min(score_q);
-                if shared > max_shared_score {
-                    max_shared_score = shared;
-                }
-            }
-        }
-    }
-
-    // Same two-band scheme as `similar_to_impl`; see the note there.
-    Ok(if max_shared_score > 0.0 {
-        max_shared_score as f64
+    if strongest > 0.0 {
+        strongest as f64
     } else {
-        cosine - 1.0
-    })
+        cosine_similarity(&a.embedding, &b.embedding) - 1.0
+    }
 }
 
 /// Convert a similarity score to a distance value for `<~>`.
@@ -303,7 +190,7 @@ pub(crate) fn similar_to_with_precomputed(
 /// or `ORDER BY ... <~> ...` returns rows in the wrong order.
 ///
 /// `1 / (3 + score)` rather than the earlier `1 / (1 + score)` because
-/// [`similar_to_impl`]'s no-shared-feature fallback now returns
+/// [`compare`]'s no-shared-feature fallback now returns
 /// `cosine - 1.0`, i.e. down to -2.  The old form had its pole at -1, inside
 /// that range: it went to infinity there and NEGATIVE below, which would have
 /// inverted the order for the most dissimilar pairs.  Moving the pole to -3
@@ -385,23 +272,11 @@ pub(crate) fn embed_text(
         return Err(PgInferError::EmptyPrompt);
     }
 
-    let hidden = handle.config.hidden_size;
-    if token_ids.len() == 1 {
-        Ok(handle
-            .embeddings
-            .row(token_ids[0] as usize)
-            .mapv(|v| v * handle.embed_scale))
-    } else {
-        let mut avg = Array1::<f32>::zeros(hidden);
-        for &tok in &token_ids {
-            avg += &handle
-                .embeddings
-                .row(tok as usize)
-                .mapv(|v| v * handle.embed_scale);
-        }
-        avg /= token_ids.len() as f32;
-        Ok(avg)
+    let mut sum = Array1::<f32>::zeros(handle.config.hidden_size);
+    for &tok in &token_ids {
+        sum += &handle.embed_token(tok)?;
     }
+    Ok(sum / token_ids.len() as f32)
 }
 
 /// Cosine similarity between two 1-D vectors.

@@ -121,9 +121,70 @@ impl VindexConfig {
                 field: "bitnet_layout",
             });
         }
+        self.validate_shape()
+    }
+
+    /// Reject counts no real model has.
+    ///
+    /// Loading allocates in proportion to these numbers, and a failed
+    /// allocation aborts the process: inside PostgreSQL that restarts the
+    /// whole server.  With every dimension bounded here, products of them
+    /// also stay far from overflowing u64.
+    fn validate_shape(&self) -> Result<(), crate::VindexError> {
+        let bad = |what: String| Err(crate::VindexError::Parse(format!("index.json: {what}")));
+        for (name, value, max) in [
+            ("num_layers", self.num_layers, MAX_LAYERS),
+            ("hidden_size", self.hidden_size, MAX_HIDDEN_SIZE),
+            ("vocab_size", self.vocab_size, MAX_ROWS),
+        ] {
+            if value == 0 || value > max {
+                return bad(format!("{name} is {value}, expected 1..={max}"));
+            }
+        }
+        for info in &self.layers {
+            if info.layer >= self.num_layers {
+                return bad(format!(
+                    "layer {} listed in a {}-layer model",
+                    info.layer, self.num_layers
+                ));
+            }
+            if info.num_features > MAX_ROWS {
+                return bad(format!(
+                    "layer {} claims {} features",
+                    info.layer, info.num_features
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that `gate_vectors.bin`, `file_len` bytes long, holds every layer
+    /// this config describes.
+    pub fn validate_gate_file(&self, file_len: u64) -> Result<(), crate::VindexError> {
+        let row_bytes = match self.dtype {
+            crate::config::dtype::StorageDtype::Ternary => self.hidden_size / 4,
+            dtype => self.hidden_size * crate::config::dtype::bytes_per_float(dtype),
+        } as u64;
+        for info in &self.layers {
+            let end = info
+                .offset
+                .saturating_add(info.num_features as u64 * row_bytes);
+            if end > file_len {
+                return Err(crate::VindexError::Parse(format!(
+                    "gate_vectors.bin is {file_len} bytes but layer {} ends at {end}; \
+                     the file is truncated or index.json does not belong to it",
+                    info.layer
+                )));
+            }
+        }
         Ok(())
     }
 }
+
+const MAX_LAYERS: usize = 4096;
+const MAX_HIDDEN_SIZE: usize = 1 << 20;
+/// Bound on vocabulary size and on features per layer.
+const MAX_ROWS: usize = 1 << 28;
 
 /// Provenance: which model checkpoint this vindex was built from.
 #[derive(Debug, Clone, Serialize, Deserialize)]

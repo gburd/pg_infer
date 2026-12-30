@@ -37,6 +37,55 @@ pub struct LayerBands {
     pub output: [usize; 2],
 }
 
+// ── /v1/models ────────────────────────────────────────────────────────────────
+
+/// `GET /v1/models`: an OpenAI model list with larql's extra fields.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelsResponse {
+    #[serde(default)]
+    pub data: Vec<ServedModel>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServedModel {
+    pub id: String,
+    /// Prefix of this model's routes.  Absent on servers that predate it,
+    /// which serve one model under `/v1`.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+impl ModelsResponse {
+    /// Route prefix of `wanted`, an id or alias.  `None` picks the server's
+    /// only model, and is an error when there are several.
+    pub fn route_prefix(&self, wanted: Option<&str>) -> Result<String, String> {
+        let known = || {
+            let ids: Vec<&str> = self.data.iter().map(|m| m.id.as_str()).collect();
+            ids.join(", ")
+        };
+        let model = match wanted {
+            Some(name) => self
+                .data
+                .iter()
+                .find(|m| m.id == name || m.aliases.iter().any(|a| a == name))
+                .ok_or_else(|| format!("no model '{name}' on this server; it has: {}", known()))?,
+            None => match self.data.as_slice() {
+                [only] => only,
+                [] => return Err("the server has no models loaded".into()),
+                _ => {
+                    return Err(format!(
+                        "the server has several models, so name one as server_model: {}",
+                        known()
+                    ))
+                }
+            },
+        };
+        Ok(model.path.clone().unwrap_or_else(|| "/v1".into()))
+    }
+}
+
 // ── /v1/describe ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]

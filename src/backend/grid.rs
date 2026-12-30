@@ -97,6 +97,7 @@ impl GridBackend {
     pub fn connect(
         model_id: &str,
         grid_url: &str,
+        api_key: Option<String>,
         poll_interval: Duration,
         timeout: Duration,
     ) -> Result<Self, PgInferError> {
@@ -108,7 +109,13 @@ impl GridBackend {
         let stop = Arc::new(AtomicBool::new(false));
 
         // Initial synchronous discovery.
-        discover_and_update(model_id, grid_url, timeout, &route_table)?;
+        discover_and_update(
+            model_id,
+            grid_url,
+            api_key.as_deref(),
+            timeout,
+            &route_table,
+        )?;
 
         // Verify we got at least one server.
         {
@@ -136,6 +143,7 @@ impl GridBackend {
                 poller_loop(
                     &poller_model_id,
                     &poller_grid_url,
+                    api_key.as_deref(),
                     poller_timeout,
                     poll_interval,
                     &poller_table,
@@ -187,10 +195,11 @@ impl Drop for GridBackend {
 fn discover_and_update(
     model_id: &str,
     grid_url: &str,
+    api_key: Option<&str>,
     timeout: Duration,
     route_table: &Arc<RwLock<RouteTable>>,
 ) -> Result<(), PgInferError> {
-    let discovered = discover_servers(model_id, grid_url, timeout)?;
+    let discovered = discover_servers(model_id, grid_url, api_key, timeout)?;
 
     let mut table = route_table
         .write()
@@ -208,7 +217,7 @@ fn discover_and_update(
     // Add new servers.
     for url in &discovered {
         if !existing_urls.contains(url) {
-            match RemoteBackend::connect(url, timeout) {
+            match RemoteBackend::connect(url, Some(model_id), api_key, timeout) {
                 Ok(backend) => {
                     table.servers.push(ServerEntry {
                         url: url.clone(),
@@ -229,12 +238,13 @@ fn discover_and_update(
 fn discover_servers(
     model_id: &str,
     grid_url: &str,
+    api_key: Option<&str>,
     timeout: Duration,
 ) -> Result<Vec<String>, PgInferError> {
     // Use a temporary CancellableClient to probe the grid's /v1/models.
     use infer_client::{CancelToken, CancellableClient};
 
-    let client = CancellableClient::connect(grid_url, timeout)
+    let client = CancellableClient::connect_with_key(grid_url, api_key, timeout)
         .map_err(|e| PgInferError::Remote(format!("grid connect {grid_url}: {e}")))?;
 
     let cancel = CancelToken::new();
@@ -285,6 +295,7 @@ fn discover_servers(
 fn poller_loop(
     model_id: &str,
     grid_url: &str,
+    api_key: Option<&str>,
     timeout: Duration,
     poll_interval: Duration,
     route_table: &Arc<RwLock<RouteTable>>,
@@ -297,7 +308,7 @@ fn poller_loop(
         }
         // Best-effort refresh — errors are silently ignored (stale table
         // continues serving until next successful poll).
-        let _ = discover_and_update(model_id, grid_url, timeout, route_table);
+        let _ = discover_and_update(model_id, grid_url, api_key, timeout, route_table);
         if stop.load(Ordering::SeqCst) {
             return;
         }
@@ -344,7 +355,7 @@ impl Backend for GridBackend {
     /// The whole batch goes to one server rather than being split across
     /// the route table: every server hosts the same model here, so
     /// splitting buys nothing and would multiply connections.
-    /// ponytail: revisit if a batch ever exceeds one server's useful
+    /// shortcut: one server per batch; revisit if a batch ever exceeds one server's useful
     /// concurrency, at which point chunking across servers is the fix.
     fn describe_many(
         &self,

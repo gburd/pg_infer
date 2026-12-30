@@ -1480,7 +1480,7 @@ fn weight_manifest_round_trip() {
         family: "test".into(),
         source: None,
         checksums: None,
-        num_layers: 0,
+        num_layers: 1,
         hidden_size: 4,
         intermediate_size: 3,
         vocab_size: 4,
@@ -3247,57 +3247,6 @@ fn gate_q4_data_returns_correct_bytes() {
 }
 
 // ══════════════════════════════════════════════════════════════
-// LM HEAD KNN
-// ══════════════════════════════════════════════════════════════
-
-#[test]
-fn lm_head_knn_returns_top_k() {
-    let hidden = 4;
-    let vocab = 8;
-
-    // Build a small lm_head: [vocab, hidden]
-    let mut lm_head = vec![0.0f32; vocab * hidden];
-    // Token 0 responds to dim 0
-    lm_head[0] = 10.0;
-    // Token 3 responds to dim 1
-    lm_head[3 * hidden + 1] = 5.0;
-    // Token 7 responds to dim 2
-    lm_head[7 * hidden + 2] = 3.0;
-
-    // Write to temp file
-    let dir = std::env::temp_dir().join("infer_test_lm_head");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let lm_bytes: Vec<u8> = lm_head.iter().flat_map(|f| f.to_le_bytes()).collect();
-    std::fs::write(dir.join("lm_head.bin"), &lm_bytes).unwrap();
-
-    let mut idx = VectorIndex::new(vec![None], vec![None], 1, hidden);
-    idx.load_lm_head(&dir).unwrap();
-    assert!(idx.has_lm_head());
-
-    // Query aligned with dim 0 → token 0 should win
-    let query = Array1::from_vec(vec![1.0, 0.0, 0.0, 0.0]);
-    let hits = idx.lm_head_knn(&query, 3);
-    assert_eq!(hits.len(), 3);
-    assert_eq!(hits[0].0, 0, "token 0 should be top-1 for dim 0 query");
-    assert!(
-        hits[0].1 > hits[1].1,
-        "results should be sorted by score desc"
-    );
-
-    // Query aligned with dim 1 → token 3 should win
-    let query = Array1::from_vec(vec![0.0, 1.0, 0.0, 0.0]);
-    let hits = idx.lm_head_knn(&query, 3);
-    assert_eq!(hits[0].0, 3, "token 3 should be top-1 for dim 1 query");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-// ══════════════════════════════════════════════════════════════
-// HNSW INTEGRATION
-// ══════════════════════════════════════════════════════════════
-
-// ══════════════════════════════════════════════════════════════
 // ADAPTIVE RESIDENCY
 // ══════════════════════════════════════════════════════════════
 
@@ -4036,4 +3985,78 @@ fn streaming_extract_preserves_per_layer_intermediate_for_variable_ffn() {
 
     let _ = std::fs::remove_dir_all(&model_dir);
     let _ = std::fs::remove_dir_all(&output_dir);
+}
+
+// ══════════════════════════════════════════════════════════════
+// LOADING DAMAGED OR REPLACED FILES
+// ══════════════════════════════════════════════════════════════
+
+/// A one-layer f16 vindex with two features, written by hand.
+fn write_f16_vindex(dir: &std::path::Path) {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).unwrap();
+    let gates = [1.0f32, 0.0, 0.0, 2.0];
+    std::fs::write(
+        dir.join("gate_vectors.bin"),
+        infer_models::quant::half::encode_f16(&gates),
+    )
+    .unwrap();
+    let mut meta = Vec::new();
+    for word in [0x444D_4554u32, 1, 1, 1, 2] {
+        meta.extend(word.to_le_bytes());
+    }
+    for token in [1u32, 2] {
+        meta.extend(token.to_le_bytes());
+        meta.extend(0.5f32.to_le_bytes());
+        meta.extend(token.to_le_bytes());
+        meta.extend(1.0f32.to_le_bytes());
+    }
+    std::fs::write(dir.join("down_meta.bin"), meta).unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        r#"{"version":"1.0","added_tokens":[],"model":{"type":"WordLevel",
+            "vocab":{"zero":0,"one":1,"two":2},"unk_token":"zero"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("index.json"),
+        r#"{"version":2,"model":"t","family":"t","num_layers":1,"hidden_size":2,
+            "intermediate_size":2,"vocab_size":3,"embed_scale":1.0,"dtype":"f16","down_top_k":1,
+            "layers":[{"layer":0,"num_features":2,"offset":0,"length":8}]}"#,
+    )
+    .unwrap();
+}
+
+fn load(dir: &std::path::Path) -> Result<VectorIndex, infer_vindex::VindexError> {
+    VectorIndex::load_vindex(dir, &mut infer_vindex::SilentLoadCallbacks)
+}
+
+#[test]
+fn saving_a_loaded_f16_vindex_keeps_scores_and_metadata() {
+    let dir = std::env::temp_dir().join("infer_test_resave_f16");
+    write_f16_vindex(&dir);
+    let query = Array1::from_vec(vec![1.0, 1.0]);
+    let before = load(&dir).unwrap();
+    let mut config = infer_vindex::load_vindex_config(&dir).unwrap();
+    before.save_vindex(&dir, &mut config).unwrap();
+
+    let after = load(&dir).unwrap();
+    assert_eq!(after.gate_knn(0, &query, 2), vec![(1, 2.0), (0, 1.0)]);
+    assert_eq!(after.feature_meta(0, 1).unwrap().top_token, "two");
+    // The first index still maps the files it opened, not their replacements.
+    assert_eq!(before.gate_knn(0, &query, 2), after.gate_knn(0, &query, 2));
+    assert_eq!(before.feature_meta(0, 1).unwrap().top_token, "two");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn truncated_metadata_is_an_error() {
+    let dir = std::env::temp_dir().join("infer_test_short_meta");
+    write_f16_vindex(&dir);
+    let path = dir.join("down_meta.bin");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    let error = load(&dir).err().expect("refused").to_string();
+    assert!(error.contains("truncated"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

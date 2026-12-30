@@ -48,6 +48,12 @@ impl VectorIndex {
         meta
     }
 
+    /// The tokenizer that decodes the mapped feature metadata.  Sharing it
+    /// saves callers from parsing a multi-megabyte tokenizer.json again.
+    pub fn tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+        self.down_meta_mmap.as_ref().map(|dm| dm.tokenizer.clone())
+    }
+
     /// Number of features indexed at a layer.
     pub fn num_features(&self, layer: usize) -> usize {
         // Check mmap first
@@ -190,18 +196,6 @@ impl VectorIndex {
         None
     }
 
-    /// Number of features at a layer (works in both heap and mmap mode).
-    pub fn num_features_at(&self, layer: usize) -> usize {
-        if self.gate_mmap_bytes.is_some() {
-            self.gate_mmap_slices
-                .get(layer)
-                .map(|s| s.num_features)
-                .unwrap_or(0)
-        } else {
-            self.num_features(layer)
-        }
-    }
-
     /// Release (ask the kernel to evict) resident pages for every mmap'd
     /// file this index holds. Best-effort: calls `madvise(MADV_DONTNEED)`
     /// on each mapping. On Linux this immediately drops clean pages from
@@ -239,12 +233,6 @@ impl VectorIndex {
         if let Some(ref m) = self.up_features_mmap {
             advise(m);
         }
-        if let Some(ref m) = self.lm_head_mmap {
-            advise(m);
-        }
-        if let Some(ref m) = self.lm_head_f16_mmap {
-            advise(m);
-        }
         if let Some(ref m) = self.interleaved_mmap {
             advise(m);
         }
@@ -257,9 +245,6 @@ impl VectorIndex {
         if let Some(ref m) = self.gate_q4_mmap {
             advise(m);
         }
-        if let Some(ref m) = self.lm_head_q4_mmap {
-            advise(m);
-        }
         if let Some(ref m) = self.attn_q4k_mmap {
             advise(m);
         }
@@ -268,41 +253,6 @@ impl VectorIndex {
         }
         if let Some(ref m) = self.attn_q8_mmap {
             advise(m);
-        }
-    }
-
-    /// Pre-decode f16 gate vectors to f32 for lock-free access.
-    /// For f32 vindexes this is a no-op — the mmap path is already zero-copy.
-    pub fn warmup(&self) {
-        if self.gate_mmap_dtype == crate::config::dtype::StorageDtype::F32 {
-            return;
-        }
-
-        let Some(ref mmap) = self.gate_mmap_bytes else {
-            return;
-        };
-        let mut warmed = self.warmed_gates.write().unwrap();
-        if warmed.len() < self.num_layers {
-            warmed.resize_with(self.num_layers, || None);
-        }
-        for layer in 0..self.num_layers {
-            if warmed[layer].is_some() {
-                continue;
-            }
-            if let Some(slice) = self.gate_mmap_slices.get(layer) {
-                if slice.num_features == 0 {
-                    continue;
-                }
-                let bpf = crate::config::dtype::bytes_per_float(self.gate_mmap_dtype);
-                let byte_offset = slice.float_offset * bpf;
-                let byte_count = slice.num_features * self.hidden_size * bpf;
-                let byte_end = byte_offset + byte_count;
-                if byte_end > mmap.len() {
-                    continue;
-                }
-                let raw = &mmap[byte_offset..byte_end];
-                warmed[layer] = Some(infer_models::quant::half::decode_f16(raw));
-            }
         }
     }
 }

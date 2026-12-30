@@ -168,7 +168,9 @@ pub fn build_vindex_streaming(
     let mut gate_file: GateSink = if drop_gate_vectors {
         GateSink::Discard(std::io::sink())
     } else {
-        GateSink::File(BufWriter::new(std::fs::File::create(&gate_path)?))
+        GateSink::File(BufWriter::new(crate::mmap_util::create_replacing(
+            &gate_path,
+        )?))
     };
     let mut layer_infos: Vec<VindexLayerInfo> = Vec::new();
     let mut offset: u64 = 0;
@@ -361,7 +363,8 @@ pub fn build_vindex_streaming(
     let vocab_size = embed.shape()[0];
     let embed_data = embed.as_slice().unwrap();
     let embed_bytes = crate::config::dtype::encode_floats(embed_data, dtype);
-    std::fs::write(output_dir.join("embeddings.bin"), &embed_bytes)?;
+    crate::mmap_util::create_replacing(&output_dir.join("embeddings.bin"))?
+        .write_all(&embed_bytes)?;
     callbacks.on_stage_done("embeddings", 0.0);
     write_checkpoint(output_dir, "embeddings")?;
 

@@ -4,11 +4,10 @@
 //! - `types`      — FeatureMeta, GateIndex trait, WalkHit, callbacks
 //! - `core`       — VectorIndex struct + constructors + loading
 //! - `gate`       — Gate KNN search: brute-force, batched, Q4
-//! - `accessors`  — Metadata + gate-vector readers + warmup
+//! - `accessors`  — Metadata + gate-vector readers
 //! - `walk`       — FFN walk data: feature-major down/up vectors,
 //!                  interleaved (f32 + Q4 + Q4_K), gate Q4 mmap loaders
 //! - `attn`       — Attention weight loaders (Q8, Q4_K, Q4)
-//! - `lm_head`    — LM-head loaders + KNN (f32 + Q4)
 //! - `mutate`     — Gate vector mutation (INSERT/DELETE)
 //! - `router`     — MoE expert routing
 //! - `residency`  — Adaptive Q4/f32 layer pinning manager
@@ -18,7 +17,6 @@ mod attn;
 pub mod core;
 mod gate;
 mod gate_trait;
-mod lm_head;
 mod loaders;
 pub mod mutate;
 pub mod residency;

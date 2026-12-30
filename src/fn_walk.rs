@@ -31,7 +31,7 @@ fn walk(
     Box<dyn std::error::Error>,
 > {
     let model_name = registry::resolve_model_name(model)?;
-    let top_k = top.unwrap_or(20) as usize;
+    let top_k = helpers::row_limit(top, 20)?;
 
     let rows = registry::with_backend(&model_name, |backend| {
         let hits = backend.walk(prompt, top_k)?;
@@ -66,11 +66,7 @@ pub(crate) fn mmap_walk(
     //    the LARQL CLI behaviour.  "average" mode averages all token
     //    embeddings instead.
     let query: Array1<f32> = if crate::gucs::walk_embed_mode_is_last() {
-        let last_tok = token_ids[token_ids.len() - 1];
-        handle
-            .embeddings
-            .row(last_tok as usize)
-            .mapv(|v| v * handle.embed_scale)
+        handle.embed_token(token_ids[token_ids.len() - 1])?
     } else {
         crate::fn_similar::embed_text(handle, prompt)?
     };
@@ -132,7 +128,7 @@ fn infer_explain_walk(
     Box<dyn std::error::Error>,
 > {
     let model_name = registry::resolve_model_name(model)?;
-    let top_k = top.unwrap_or(5) as usize;
+    let top_k = helpers::row_limit(top, 5)?;
 
     let rows = registry::with_backend(&model_name, |backend| {
         let hits = backend.explain_walk(prompt, top_k)?;
@@ -163,11 +159,7 @@ pub(crate) fn mmap_explain_walk(
 
     // 2. Build the query vector (same as walk).
     let query: Array1<f32> = if crate::gucs::walk_embed_mode_is_last() {
-        let last_tok = token_ids[token_ids.len() - 1];
-        handle
-            .embeddings
-            .row(last_tok as usize)
-            .mapv(|v| v * handle.embed_scale)
+        handle.embed_token(token_ids[token_ids.len() - 1])?
     } else {
         crate::fn_similar::embed_text(handle, prompt)?
     };

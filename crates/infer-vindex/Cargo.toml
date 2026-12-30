@@ -39,8 +39,10 @@ memmap2 = "0.9"
 libc = "0.2"
 
 # HuggingFace Hub integration
-hf-hub = "0.5"
-reqwest = { version = "0.12", features = ["blocking", "json"] }
+# rustls, not the default OpenSSL: a release binary linked against the build
+# host's libssl does not load where that library is older or trimmed.
+hf-hub = { version = "0.5", default-features = false, features = ["ureq"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "http2", "charset", "system-proxy"] }
 
 [features]
 default = []

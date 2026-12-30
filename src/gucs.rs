@@ -2,6 +2,8 @@ use std::ffi::CString;
 
 use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting};
 
+use crate::error::PgInferError;
+
 /// Session-level default model name.  When a query function omits the
 /// `model` parameter it falls back to this GUC.
 pub static DEFAULT_MODEL: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
@@ -21,9 +23,10 @@ pub static AUTO_DOWNLOAD: GucSetting<bool> = GucSetting::<bool>::new(true);
 
 /// Gate score threshold for describe()/implies().
 ///
-/// Default 5.0 (matches LARQL).  Set to 0 for adaptive mode
-/// (`max_score × 0.1`).  A positive value is a fixed threshold.
-pub static GATE_THRESHOLD: GucSetting<f64> = GucSetting::<f64>::new(5.0);
+/// 0 means adaptive: a tenth of the query's best score.  Gate scores have no
+/// common scale (Qwen 0.5B peaks near 0.1, BitNet above 300), so no fixed
+/// value suits every model.  A positive value is a fixed threshold.
+pub static GATE_THRESHOLD: GucSetting<f64> = GucSetting::<f64>::new(0.0);
 
 /// Top-K features per layer for describe().
 pub static DESCRIBE_TOP_K: GucSetting<i32> = GucSetting::<i32>::new(20);
@@ -44,13 +47,6 @@ pub static WALK_EMBED_MODE: GucSetting<Option<CString>> =
 pub static LOG_LEVEL: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c"info"));
 
-/// Whether to pre-decode f16 gate vectors to f32 on model load.
-///
-/// WARNING: Warmup decodes all layers to f32 in RAM, which can consume
-/// 2-3GB per model. Disabled by default to avoid out-of-memory crashes.
-/// Layers are decoded lazily on first use and cached.
-pub static WARMUP_ON_LOAD: GucSetting<bool> = GucSetting::<bool>::new(false);
-
 /// Maximum layers to query in similar_to() for performance.
 ///
 /// When a model has more layers than this value, sample evenly across
@@ -64,30 +60,21 @@ pub static SIMILARITY_MAX_LAYERS: GucSetting<i32> = GucSetting::<i32>::new(0);
 /// Provides 4-8x speedup on multi-core systems but increases CPU usage.
 pub static PARALLEL_SIMILARITY: GucSetting<bool> = GucSetting::<bool>::new(false);
 
-/// Maximum decoded gate layers kept in memory per model per backend.
-///
-/// F16 gate vectors are decoded to f32 on first use; this caps how many
-/// decoded layers remain resident.  0 = unlimited (dangerous for large
-/// models).  For Qwen 2.5 3B each decoded layer is ~112 MB, so 4 layers
-/// = ~450 MB per backend, 12 layers = ~1.3 GB.  Default: 4.
-pub static GATE_CACHE_MAX_LAYERS: GucSetting<i32> = GucSetting::<i32>::new(4);
-
 // ---------------------------------------------------------------------------
 // Remote backend configuration
 // ---------------------------------------------------------------------------
-
-/// Default backend: "local" (mmap) or "remote" (larql-server over HTTP).
-///
-/// A model's `infer.models.backend` column overrides this.  If a row
-/// doesn't specify, this GUC provides the fallback.  Session-scoped so
-/// operators can test the remote path without reconfiguring every row.
-pub static DEFAULT_BACKEND: GucSetting<Option<CString>> =
-    GucSetting::<Option<CString>>::new(Some(c"local"));
 
 /// Default larql-server URL when a model registered with backend='remote'
 /// omits `server_url`.  E.g. `http://localhost:8080` or (once UDS lands)
 /// `uds:///run/larql.sock`.
 pub static DEFAULT_SERVER_URL: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(None);
+
+/// File holding the bearer token for larql-servers started with `--api-key`.
+///
+/// A file rather than the key itself, because a session that has not loaded
+/// this library yet lets any role `SHOW` a setting under its prefix.
+pub static SERVER_API_KEY_FILE: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(None);
 
 /// Per-request timeout for remote backend calls, in milliseconds.
@@ -154,7 +141,7 @@ pub unsafe fn init() {
     GucRegistry::define_float_guc(
         c"infer.gate_threshold",
         c"Gate score threshold for describe()/implies().",
-        c"Default 5.0 (matches LARQL). Set to 0 for adaptive (max_score * 0.1).",
+        c"0 (the default) keeps scores above a tenth of the query's best.",
         &GATE_THRESHOLD,
         0.0,
         1000.0,
@@ -193,15 +180,6 @@ pub unsafe fn init() {
         GucFlags::default(),
     );
 
-    GucRegistry::define_bool_guc(
-        c"infer.warmup_on_load",
-        c"Pre-decode f16 gate vectors on model load.",
-        c"When true, f16 gates are decoded to f32 on first load for faster queries. Default: true.",
-        &WARMUP_ON_LOAD,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
     GucRegistry::define_int_guc(
         c"infer.similarity_max_layers",
         c"Maximum layers to query in similar_to().",
@@ -222,31 +200,20 @@ pub unsafe fn init() {
         GucFlags::default(),
     );
 
-    GucRegistry::define_int_guc(
-        c"infer.gate_cache_max_layers",
-        c"Maximum decoded gate layers kept in memory per model.",
-        c"Caps f16-to-f32 decode cache. Each layer ~112 MB for 3B models. 0 = unlimited. Default: 4.",
-        &GATE_CACHE_MAX_LAYERS,
-        0,
-        100,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
-    GucRegistry::define_string_guc(
-        c"infer.default_backend",
-        c"Default backend: 'local' (mmap) or 'remote' (larql-server).",
-        c"Per-model override via infer.models.backend. Default: 'local'.",
-        &DEFAULT_BACKEND,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
     GucRegistry::define_string_guc(
         c"infer.default_server_url",
         c"Fallback larql-server URL when a remote model omits server_url.",
         c"Example: 'http://localhost:8080'. Default: unset.",
         &DEFAULT_SERVER_URL,
+        GucContext::Suset,
+        GucFlags::default(),
+    );
+
+    GucRegistry::define_string_guc(
+        c"infer.server_api_key_file",
+        c"File holding the API key sent to remote and grid larql-servers.",
+        c"Absolute path, readable by the PostgreSQL server. Default: unset.",
+        &SERVER_API_KEY_FILE,
         GucContext::Suset,
         GucFlags::default(),
     );
@@ -323,11 +290,6 @@ pub fn walk_embed_mode_is_last() -> bool {
         .unwrap_or(false)
 }
 
-/// Return true if warmup-on-load is enabled.
-pub fn warmup_on_load() -> bool {
-    WARMUP_ON_LOAD.get()
-}
-
 /// Return the maximum layers to query in similar_to(). 0 = no limit.
 pub fn similarity_max_layers() -> usize {
     SIMILARITY_MAX_LAYERS.get() as usize
@@ -338,23 +300,9 @@ pub fn parallel_similarity() -> bool {
     PARALLEL_SIMILARITY.get()
 }
 
-/// Return the gate cache max layers (0 = unlimited).
-pub fn gate_cache_max_layers() -> usize {
-    GATE_CACHE_MAX_LAYERS.get() as usize
-}
-
 // ---------------------------------------------------------------------------
 // Remote backend accessors
 // ---------------------------------------------------------------------------
-
-/// Return the configured default backend ("local" or "remote").
-#[allow(dead_code)] // reserved for per-session default fallback in Phase C3
-pub fn default_backend() -> String {
-    DEFAULT_BACKEND
-        .get()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "local".to_string())
-}
 
 /// Return the configured default server URL, or auto-detect a colocated
 /// larql-server via well-known Unix socket paths.
@@ -363,6 +311,29 @@ pub fn default_server_url() -> Option<String> {
         .get()
         .map(|s| s.to_string_lossy().into_owned())
         .or_else(crate::backend::remote::detect_local_socket)
+}
+
+/// The API key for remote servers, or `None` when no file is configured.
+pub fn server_api_key() -> Result<Option<String>, PgInferError> {
+    let Some(path) = SERVER_API_KEY_FILE
+        .get()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let key = std::fs::read_to_string(&path).map_err(|e| {
+        PgInferError::Config(format!(
+            "infer.server_api_key_file: cannot read {path}: {e}"
+        ))
+    })?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(PgInferError::Config(format!(
+            "infer.server_api_key_file: {path} is empty"
+        )));
+    }
+    Ok(Some(key.to_string()))
 }
 
 /// Remote request timeout as a `Duration`.

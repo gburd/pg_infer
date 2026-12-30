@@ -3,6 +3,22 @@
 //! Matches the filtering logic in LARQL
 //! `crates/larql-lql/src/executor/helpers.rs:42-102`.
 
+use crate::error::PgInferError;
+
+/// Resolve a SQL `top` argument.  Zero and negative values are errors rather
+/// than "everything" or "nothing", which is what the callees would make of them.
+pub(crate) fn row_limit(top: Option<i32>, default: usize) -> Result<usize, PgInferError> {
+    match top {
+        None => Ok(default),
+        Some(n) => match usize::try_from(n) {
+            Ok(n) if n > 0 => Ok(n),
+            _ => Err(PgInferError::Config(format!(
+                "top must be at least 1, got {n}"
+            ))),
+        },
+    }
+}
+
 /// Heuristic: is a token readable enough to show to the user?
 /// Filters out encoding garbage, isolated combining marks, etc.
 pub(crate) fn is_readable_token(tok: &str) -> bool {

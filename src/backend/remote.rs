@@ -28,6 +28,7 @@ use std::time::Duration;
 use infer_client::{BatchItem, CancelToken, CancellableClient, ClientError, Method};
 
 use crate::error::PgInferError;
+use crate::fn_describe::{adaptive_threshold, fixed_threshold};
 
 use super::{
     Backend, CacheStats, Edge, ExplainedHit, FeatureMetaLite, FeatureRow, FeatureSnapshot, Hit,
@@ -37,7 +38,9 @@ use super::{
 /// Probe for a colocated larql-server on well-known UDS paths.
 /// Returns the first path that exists as a Unix socket.
 pub fn detect_local_socket() -> Option<String> {
-    let candidates: &[&str] = &["/run/larql.sock", "/tmp/larql.sock"];
+    // Not /tmp: any local user could put a socket there, answer for the real
+    // server, and receive the API key.
+    let candidates: &[&str] = &["/run/larql.sock"];
 
     let pgdata_sock = std::env::var("PGDATA")
         .ok()
@@ -58,6 +61,9 @@ pub fn detect_local_socket() -> Option<String> {
 pub struct RemoteBackend {
     /// Origin URL (for error messages and diagnostics).
     pub server_url: String,
+    /// Path prefix of the model's routes: `/v1`, or `/v1/<id>` on a server
+    /// that holds several models.
+    prefix: String,
     /// Layer count cached at load time from `/v1/stats`.
     pub num_layers: usize,
     /// Hidden size cached at load time.
@@ -99,16 +105,30 @@ impl LayerBandsCached {
 
 impl RemoteBackend {
     /// Connect to a `larql-server` and cache its stats.
-    pub fn connect(server_url: &str, timeout: Duration) -> Result<Self, PgInferError> {
-        let client = CancellableClient::connect(server_url, timeout)
+    ///
+    /// `server_model` names one of the server's models, by id or alias.  It may
+    /// be `None` only when the server has exactly one.
+    pub fn connect(
+        server_url: &str,
+        server_model: Option<&str>,
+        api_key: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, PgInferError> {
+        let client = CancellableClient::connect_with_key(server_url, api_key, timeout)
             .map_err(|e| PgInferError::Remote(format!("connect {server_url}: {e}")))?;
 
-        // Pull /v1/stats to learn layer count + hidden size + bands.
-        // At connect time there's no PG backend yet (this runs from
-        // infer_create_model_remote), so a plain no-tick GET is fine.
+        // The grid poller connects from its own thread, where PostgreSQL's
+        // interrupt flag must not be read, so these requests do not poll it.
         let cancel = CancelToken::new();
+        let listing = client
+            .get_json::<infer_client::ModelsResponse>("/v1/models", &cancel)
+            .map_err(|e| PgInferError::Remote(format!("models {server_url}: {e}")))?;
+        let prefix = listing
+            .route_prefix(server_model)
+            .map_err(|e| PgInferError::Remote(format!("{server_url}: {e}")))?;
+
         let stats: infer_client::StatsResponse = client
-            .get_json("/v1/stats", &cancel)
+            .get_json(&format!("{prefix}/stats"), &cancel)
             .map_err(|e| PgInferError::Remote(format!("stats {server_url}: {e}")))?;
 
         let layer_bands = stats.layer_bands.map(|b| LayerBandsCached {
@@ -132,6 +152,7 @@ impl RemoteBackend {
 
         Ok(Self {
             server_url: server_url.to_string(),
+            prefix,
             num_layers: stats.layers,
             hidden_size: stats.hidden_size,
             layer_bands,
@@ -140,7 +161,12 @@ impl RemoteBackend {
         })
     }
 
-    /// Whether the server is known to serve `path`.
+    /// Full path of one of this model's routes, e.g. `route("describe")`.
+    fn route(&self, name: &str) -> String {
+        format!("{}/{name}", self.prefix)
+    }
+
+    /// Whether the server is known to serve this model's `name` route.
     ///
     /// Three-valued on purpose:
     ///
@@ -153,8 +179,14 @@ impl RemoteBackend {
     /// Collapsing the last two into `false` would silently disable
     /// features against any older server, which is the opposite of what
     /// a capability check is for.
-    pub fn serves(&self, path: &str) -> Option<bool> {
-        self.capabilities.as_ref().map(|c| c.serves(path))
+    pub fn serves(&self, name: &str) -> Option<bool> {
+        // The report lists per-model routes in template form.
+        let path = if self.prefix == "/v1" {
+            format!("/v1/{name}")
+        } else {
+            format!("/v1/{{model_id}}/{name}")
+        };
+        self.capabilities.as_ref().map(|c| c.serves(&path))
     }
 
     /// The server's profile (`single_model`, `multi_model`,
@@ -192,6 +224,25 @@ impl RemoteBackend {
             .map_err(map_err)
     }
 
+    fn describe_path(&self, entity: &str, threshold: Option<f32>) -> String {
+        // An absent min_score means 5.0 to the server, so always send one.
+        format!(
+            "{}?entity={}&limit={}&min_score={}",
+            self.route("describe"),
+            urlencoding(entity),
+            crate::gucs::describe_top_k(),
+            threshold.unwrap_or(0.0)
+        )
+    }
+
+    fn walk_path(&self, prompt: &str, top_k: usize) -> String {
+        format!(
+            "{}?prompt={}&top={top_k}",
+            self.route("walk"),
+            urlencoding(prompt)
+        )
+    }
+
     /// Pre-warm the server: prefetch layer pages and load inference
     /// weights before the first query pays for it.
     ///
@@ -207,7 +258,7 @@ impl RemoteBackend {
         &self,
         layers: Option<&[usize]>,
     ) -> Result<Option<infer_client::WarmupResponse>, PgInferError> {
-        if self.serves("/v1/warmup") == Some(false) {
+        if self.serves("warmup") == Some(false) {
             return Ok(None);
         }
         // Omit `layers` entirely to warm every owned layer, which is the
@@ -216,7 +267,9 @@ impl RemoteBackend {
             Some(l) => serde_json::json!({ "layers": l }),
             None => serde_json::json!({}),
         };
-        optional_endpoint(self.post_json::<infer_client::WarmupResponse>("/v1/warmup", body))
+        optional_endpoint(
+            self.post_json::<infer_client::WarmupResponse>(&self.route("warmup"), body),
+        )
     }
 
     /// Fetch server-side cache statistics.
@@ -231,9 +284,9 @@ impl RemoteBackend {
     ///
     /// Returns `None` only when neither source reports anything.
     pub fn cache_stats(&self) -> Result<Option<CacheStats>, PgInferError> {
-        if self.serves("/v1/cache/stats") != Some(false) {
+        if self.serves("cache/stats") != Some(false) {
             let resp = optional_endpoint(
-                self.get_json::<infer_client::CacheStatsResponse>("/v1/cache/stats"),
+                self.get_json::<infer_client::CacheStatsResponse>(&self.route("cache/stats")),
             )?;
             if let Some(resp) = resp {
                 return Ok(Some(CacheStats {
@@ -247,7 +300,7 @@ impl RemoteBackend {
         }
 
         // Fallback: the `server` block on /v1/stats.
-        let stats: infer_client::StatsResponse = self.get_json("/v1/stats")?;
+        let stats: infer_client::StatsResponse = self.get_json(&self.route("stats"))?;
         let Some(kv) = stats.server.and_then(|s| s.v3_kv) else {
             return Ok(None);
         };
@@ -291,6 +344,23 @@ fn optional_endpoint<T>(r: Result<T, PgInferError>) -> Result<Option<T>, PgInfer
         }
         Err(e) => Err(e),
     }
+}
+
+/// The edges of one response.  The server has applied a fixed threshold; the
+/// adaptive one needs the best score, so it is applied here.
+fn edges_from(resp: infer_client::DescribeResponse, threshold: Option<f32>) -> Vec<Edge> {
+    let threshold =
+        threshold.unwrap_or_else(|| adaptive_threshold(resp.edges.iter().map(|e| e.gate_score)));
+    resp.edges
+        .into_iter()
+        .filter(|e| e.gate_score >= threshold)
+        .map(|e| Edge {
+            relation: e.relation,
+            target: e.target,
+            gate_score: e.gate_score as f64,
+            layer: e.layer as i32,
+        })
+        .collect()
 }
 
 fn map_err(e: ClientError) -> PgInferError {
@@ -347,7 +417,7 @@ impl Backend for RemoteBackend {
         // `/v1/stats` (it reports total + per-layer-0).  Approximate by
         // using features_per_layer as a uniform value until a `/v1/layers`
         // endpoint lands upstream.
-        let stats: serde_json::Value = self.get_json("/v1/stats")?;
+        let stats: serde_json::Value = self.get_json(&self.route("stats"))?;
 
         let uniform = stats
             .get("features_per_layer")
@@ -375,34 +445,9 @@ impl Backend for RemoteBackend {
         entity: &str,
         explicit_threshold: Option<f64>,
     ) -> Result<Vec<Edge>, PgInferError> {
-        let threshold = explicit_threshold
-            .filter(|t| *t > 0.0)
-            .map(|t| t as f32)
-            .unwrap_or(0.0);
-
-        let top_k = crate::gucs::describe_top_k();
-
-        let mut path = format!(
-            "/v1/describe?entity={}&limit={}",
-            urlencoding(entity),
-            top_k
-        );
-        if threshold > 0.0 {
-            path.push_str(&format!("&min_score={threshold}"));
-        }
-
-        let resp: infer_client::DescribeResponse = self.get_json(&path)?;
-
-        Ok(resp
-            .edges
-            .into_iter()
-            .map(|e| Edge {
-                relation: e.relation,
-                target: e.target,
-                gate_score: e.gate_score as f64,
-                layer: e.layer as i32,
-            })
-            .collect())
+        let threshold = fixed_threshold(explicit_threshold);
+        let resp = self.get_json(&self.describe_path(entity, threshold))?;
+        Ok(edges_from(resp, threshold))
     }
 
     /// Pipelined `describe` for many entities — one batch, N concurrent
@@ -421,28 +466,13 @@ impl Backend for RemoteBackend {
         if entities.is_empty() {
             return Ok(Vec::new());
         }
-        let threshold = explicit_threshold
-            .filter(|t| *t > 0.0)
-            .map(|t| t as f32)
-            .unwrap_or(0.0);
-        let top_k = crate::gucs::describe_top_k();
-
-        let items: Vec<BatchItem> = entities
+        let threshold = fixed_threshold(explicit_threshold);
+        let items = entities
             .iter()
-            .map(|entity| {
-                let mut url = format!(
-                    "/v1/describe?entity={}&limit={}",
-                    urlencoding(entity),
-                    top_k
-                );
-                if threshold > 0.0 {
-                    url.push_str(&format!("&min_score={threshold}"));
-                }
-                BatchItem {
-                    url,
-                    method: Method::Get,
-                    body: None,
-                }
+            .map(|entity| BatchItem {
+                url: self.describe_path(entity, threshold),
+                method: Method::Get,
+                body: None,
             })
             .collect();
 
@@ -457,18 +487,7 @@ impl Backend for RemoteBackend {
         // to know a row is missing, not infer it from a count.
         let mut out = Vec::with_capacity(entities.len());
         for r in results {
-            let resp = r.map_err(map_err)?;
-            out.push(
-                resp.edges
-                    .into_iter()
-                    .map(|e| Edge {
-                        relation: e.relation,
-                        target: e.target,
-                        gate_score: e.gate_score as f64,
-                        layer: e.layer as i32,
-                    })
-                    .collect(),
-            );
+            out.push(edges_from(r.map_err(map_err)?, threshold));
         }
         if out.len() != entities.len() {
             return Err(PgInferError::Remote(format!(
@@ -481,7 +500,7 @@ impl Backend for RemoteBackend {
     }
 
     fn walk(&self, prompt: &str, top_k: usize) -> Result<Vec<Hit>, PgInferError> {
-        let path = format!("/v1/walk?prompt={}&top={}", urlencoding(prompt), top_k);
+        let path = self.walk_path(prompt, top_k);
         let resp: infer_client::WalkResponse = self.get_json(&path)?;
 
         Ok(resp
@@ -523,12 +542,7 @@ impl Backend for RemoteBackend {
         layer: usize,
         top_k: usize,
     ) -> Result<Vec<Hit>, PgInferError> {
-        let path = format!(
-            "/v1/walk?prompt={}&top={}&layers={}",
-            urlencoding(entity),
-            top_k,
-            layer
-        );
+        let path = format!("{}&layers={layer}", self.walk_path(entity, top_k));
         let resp: infer_client::WalkResponse = self.get_json(&path)?;
 
         Ok(resp
@@ -552,12 +566,12 @@ impl Backend for RemoteBackend {
         let top_k = 50_usize;
         let items = vec![
             BatchItem {
-                url: format!("/v1/walk?prompt={}&top={}", urlencoding(a), top_k),
+                url: self.walk_path(a, top_k),
                 method: Method::Get,
                 body: None,
             },
             BatchItem {
-                url: format!("/v1/walk?prompt={}&top={}", urlencoding(b), top_k),
+                url: self.walk_path(b, top_k),
                 method: Method::Get,
                 body: None,
             },
@@ -591,13 +605,13 @@ impl Backend for RemoteBackend {
         let top_k = 50_usize;
         let mut items = Vec::with_capacity(candidates.len() + 1);
         items.push(BatchItem {
-            url: format!("/v1/walk?prompt={}&top={}", urlencoding(query), top_k),
+            url: self.walk_path(query, top_k),
             method: Method::Get,
             body: None,
         });
         for cand in candidates {
             items.push(BatchItem {
-                url: format!("/v1/walk?prompt={}&top={}", urlencoding(cand), top_k),
+                url: self.walk_path(cand, top_k),
                 method: Method::Get,
                 body: None,
             });
@@ -616,13 +630,10 @@ impl Backend for RemoteBackend {
 
         let mut scores = Vec::with_capacity(candidates.len());
         for r in iter {
-            match r {
-                Ok(cand_resp) => scores.push(overlap_max(&cand_resp.hits, &query_resp.hits)),
-                // Individual row failure: return 0.0 rather than aborting
-                // the whole scan.  Mirrors pgvector's NULL-on-dimension-
-                // mismatch behaviour for ORDER BY.
-                Err(_) => scores.push(0.0),
-            }
+            // A made-up score would rank the failed row as if it had been
+            // compared, so one failure fails the call.
+            let walk = r.map_err(map_err)?;
+            scores.push(overlap_max(&walk.hits, &query_resp.hits));
         }
         Ok(scores)
     }
@@ -635,7 +646,7 @@ impl Backend for RemoteBackend {
 
     fn infer(&self, prompt: &str, top_k: usize) -> Result<Vec<Prediction>, PgInferError> {
         let body = infer_request_body(prompt, top_k);
-        let resp: infer_client::InferResponse = self.post_json("/v1/infer", body)?;
+        let resp: infer_client::InferResponse = self.post_json(&self.route("infer"), body)?;
 
         Ok(resp
             .predictions
@@ -650,7 +661,7 @@ impl Backend for RemoteBackend {
     }
 
     fn show_relations(&self) -> Result<Vec<RelationRow>, PgInferError> {
-        let resp: infer_client::RelationsResponse = self.get_json("/v1/relations")?;
+        let resp: infer_client::RelationsResponse = self.get_json(&self.route("relations"))?;
 
         Ok(resp
             .relations
@@ -682,7 +693,7 @@ impl Backend for RemoteBackend {
         // exactly what `infer_show_features` asks for. Note this is *not*
         // gate-KNN like `describe()` — it is a metadata scan, so pushing
         // the filter down avoids shipping every feature in the layer.
-        if self.serves("/v1/select") == Some(false) {
+        if self.serves("select") == Some(false) {
             return unsupported("show_features (server serves no /v1/select)");
         }
         let mut body = serde_json::json!({
@@ -703,8 +714,9 @@ impl Backend for RemoteBackend {
             body["min_confidence"] = serde_json::json!(min_score);
         }
 
-        let Some(resp) =
-            optional_endpoint(self.post_json::<infer_client::SelectResponse>("/v1/select", body))?
+        let Some(resp) = optional_endpoint(
+            self.post_json::<infer_client::SelectResponse>(&self.route("select"), body),
+        )?
         else {
             return unsupported("show_features (server serves no /v1/select)");
         };
@@ -749,13 +761,13 @@ impl Backend for RemoteBackend {
 }
 
 /// Max overlap between two sparse gate-KNN result sets.  Matches the
-/// similarity heuristic in fn_similar::similar_to_impl: for every
+/// similarity heuristic in fn_similar::compare(): for every
 /// feature that fires in both, the contribution is `min(score_a,
 /// score_b)`; the result is the max across all such features.
 /// The strongest gate activation the two walks share, or 0.0 when they
 /// share none.
 ///
-/// NB: this diverges from the local backend deliberately.  `similar_to_impl`
+/// NB: this diverges from the local backend deliberately.  `compare()`
 /// falls back to `cosine - 1.0` when there is no shared feature, which both
 /// orders the no-overlap cases among themselves and keeps them below every
 /// gate-backed score.  Reproducing that here would cost two extra round

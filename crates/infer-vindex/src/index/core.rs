@@ -59,29 +59,8 @@ pub struct VectorIndex {
     /// Key: (layer, feature), Value: hidden_size f32 vector.
     pub(crate) up_overrides: HashMap<(usize, usize), Vec<f32>>,
 
-    /// Lazy decode cache for f16 gate vectors. Each layer decoded once on first
-    /// KNN call, then reused. Eliminates repeated f16→f32 conversion.
-    pub(crate) f16_decode_cache: Mutex<Vec<Option<Vec<f32>>>>,
-    /// LRU queue for `f16_decode_cache`. Back is oldest, front is newest.
-    /// Used with `gate_cache_max_layers` to cap decoded-gate heap growth
-    /// (a 31B f16 gate table decodes to ~26 GB if all 60 layers are kept).
-    pub(crate) gate_cache_lru: Mutex<std::collections::VecDeque<usize>>,
-    /// Cap on live entries in `f16_decode_cache`. 0 = unlimited (default —
-    /// historical behaviour, max speed). Set via `set_gate_cache_max_layers`
-    /// to bound RSS growth. When an insert would exceed the cap, the
-    /// least-recently-used layer is dropped.
-    pub(crate) gate_cache_max_layers: std::sync::atomic::AtomicUsize,
-    pub(crate) warmed_gates: std::sync::RwLock<Vec<Option<Vec<f32>>>>,
     pub(crate) down_features_mmap: Option<Arc<memmap2::Mmap>>,
     pub(crate) up_features_mmap: Option<Arc<memmap2::Mmap>>,
-    /// Mmap'd lm_head (output projection): [vocab_size, hidden_size], f32.
-    pub(crate) lm_head_mmap: Option<Arc<memmap2::Mmap>>,
-    /// Mmap'd lm_head as f16 — typically the tied-embedding case where the
-    /// vindex's `embeddings.bin` is the output projection. Carried by
-    /// `VectorIndex` so `lm_head_knn_backend` can dispatch to Metal's
-    /// `f16_gemv` without materialising a 5.6 GB f32 clone on 31B.
-    pub(crate) lm_head_f16_mmap: Option<Arc<memmap2::Mmap>>,
-    pub vocab_size: usize,
     /// Interleaved FFN data: [gate|up|down] per layer in one contiguous file.
     pub(crate) interleaved_mmap: Option<Arc<memmap2::Mmap>>,
     /// Q4_0 quantized interleaved FFN data (7x smaller, dequant on read).
@@ -116,10 +95,6 @@ pub struct VectorIndex {
     pub(crate) gate_q4_mmap: Option<Arc<memmap2::Mmap>>,
     /// Per-layer byte offset + byte length in gate_q4_mmap.
     pub(crate) gate_q4_slices: Vec<GateQ4Slice>,
-    /// Q4_0 lm_head mmap — for GPU Q4 logits (replaces CPU f32 lm_head KNN).
-    pub(crate) lm_head_q4_mmap: Option<Arc<memmap2::Mmap>>,
-    /// Q4_0 lm_head synthesized in RAM from f16 embeddings at load time.
-    pub(crate) lm_head_q4_synth: Option<Arc<Vec<u8>>>,
     /// Q4_K/Q6_K attention weights (Ollama-compatible).
     pub(crate) attn_q4k_mmap: Option<Arc<memmap2::Mmap>>,
     pub(crate) attn_q4k_manifest: Option<Vec<(usize, usize, String)>>,
@@ -146,18 +121,8 @@ impl Clone for VectorIndex {
             hidden_size: self.hidden_size,
             down_overrides: self.down_overrides.clone(),
             up_overrides: self.up_overrides.clone(),
-            f16_decode_cache: Mutex::new(vec![None; self.num_layers]),
-            gate_cache_lru: Mutex::new(std::collections::VecDeque::new()),
-            gate_cache_max_layers: std::sync::atomic::AtomicUsize::new(
-                self.gate_cache_max_layers
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            ),
-            warmed_gates: std::sync::RwLock::new(vec![None; self.num_layers]),
             down_features_mmap: self.down_features_mmap.clone(),
             up_features_mmap: self.up_features_mmap.clone(),
-            lm_head_mmap: self.lm_head_mmap.clone(),
-            lm_head_f16_mmap: self.lm_head_f16_mmap.clone(),
-            vocab_size: self.vocab_size,
             interleaved_mmap: self.interleaved_mmap.clone(),
             interleaved_q4_mmap: self.interleaved_q4_mmap.clone(),
             interleaved_q4k_mmap: self.interleaved_q4k_mmap.clone(),
@@ -165,8 +130,6 @@ impl Clone for VectorIndex {
             q4k_ffn_cache: Mutex::new((0..self.num_layers).map(|_| [None, None, None]).collect()),
             gate_q4_mmap: self.gate_q4_mmap.clone(),
             gate_q4_slices: self.gate_q4_slices.clone(),
-            lm_head_q4_mmap: self.lm_head_q4_mmap.clone(),
-            lm_head_q4_synth: self.lm_head_q4_synth.clone(),
             attn_q4k_mmap: self.attn_q4k_mmap.clone(),
             attn_q4k_manifest: self.attn_q4k_manifest.clone(),
             attn_q4_mmap: self.attn_q4_mmap.clone(),
@@ -198,15 +161,8 @@ impl VectorIndex {
             hidden_size,
             down_overrides: HashMap::new(),
             up_overrides: HashMap::new(),
-            f16_decode_cache: Mutex::new(vec![None; num_layers]),
-            gate_cache_lru: Mutex::new(std::collections::VecDeque::new()),
-            gate_cache_max_layers: std::sync::atomic::AtomicUsize::new(0),
-            warmed_gates: std::sync::RwLock::new(vec![None; num_layers]),
             down_features_mmap: None,
             up_features_mmap: None,
-            lm_head_mmap: None,
-            lm_head_f16_mmap: None,
-            vocab_size: 0,
             interleaved_mmap: None,
             interleaved_q4_mmap: None,
             interleaved_q4k_mmap: None,
@@ -216,8 +172,6 @@ impl VectorIndex {
             layer_range: None,
             gate_q4_mmap: None,
             gate_q4_slices: Vec::new(),
-            lm_head_q4_mmap: None,
-            lm_head_q4_synth: None,
             attn_q4k_mmap: None,
             attn_q4k_manifest: None,
             attn_q4_mmap: None,
@@ -248,15 +202,8 @@ impl VectorIndex {
             hidden_size,
             down_overrides: HashMap::new(),
             up_overrides: HashMap::new(),
-            f16_decode_cache: Mutex::new(vec![None; num_layers]),
-            gate_cache_lru: Mutex::new(std::collections::VecDeque::new()),
-            gate_cache_max_layers: std::sync::atomic::AtomicUsize::new(0),
-            warmed_gates: std::sync::RwLock::new(vec![None; num_layers]),
             down_features_mmap: None,
             up_features_mmap: None,
-            lm_head_mmap: None,
-            lm_head_f16_mmap: None,
-            vocab_size: 0,
             interleaved_mmap: None,
             interleaved_q4_mmap: None,
             interleaved_q4k_mmap: None,
@@ -266,8 +213,6 @@ impl VectorIndex {
             layer_range: None,
             gate_q4_mmap: None,
             gate_q4_slices: Vec::new(),
-            lm_head_q4_mmap: None,
-            lm_head_q4_synth: None,
             attn_q4k_mmap: None,
             attn_q4k_manifest: None,
             attn_q4_mmap: None,
@@ -357,7 +302,7 @@ impl VectorIndex {
             .sum()
     }
 
-    /// Approximate resident bytes: mmap regions + decoded gate cache.
+    /// Approximate resident bytes: the mapped regions.
     ///
     /// Used by pg_infer's backend LRU cache for eviction decisions.
     pub fn approx_resident_bytes(&self) -> usize {
@@ -370,13 +315,6 @@ impl VectorIndex {
 
         // Heap-mode gate vectors
         total += self.gate_heap_bytes();
-
-        // f16 decode cache (decoded layers kept in memory)
-        if let Ok(cache) = self.f16_decode_cache.lock() {
-            for entry in cache.iter().flatten() {
-                total += entry.len() * std::mem::size_of::<f32>();
-            }
-        }
 
         // Down-meta mmap
         if let Some(ref m) = self.down_meta_mmap {
@@ -391,14 +329,6 @@ impl VectorIndex {
             total += m.len();
         }
         if let Some(ref m) = self.interleaved_q4k_mmap {
-            total += m.len();
-        }
-
-        // lm_head mmaps
-        if let Some(ref m) = self.lm_head_mmap {
-            total += m.len();
-        }
-        if let Some(ref m) = self.lm_head_f16_mmap {
             total += m.len();
         }
 

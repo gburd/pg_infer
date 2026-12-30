@@ -75,7 +75,24 @@ impl Backend for MmapBackend {
     }
 
     fn similar_to(&self, a: &str, b: &str) -> Result<f64, PgInferError> {
-        crate::fn_similar::similar_to_impl(&self.handle, a, b)
+        use crate::fn_similar::{activations, compare};
+        Ok(compare(
+            &activations(&self.handle, a)?,
+            &activations(&self.handle, b)?,
+        ))
+    }
+
+    fn similar_to_many(
+        &self,
+        candidates: &[String],
+        query: &str,
+    ) -> Result<Vec<f64>, PgInferError> {
+        use crate::fn_similar::{activations, compare};
+        let query = activations(&self.handle, query)?;
+        candidates
+            .iter()
+            .map(|c| Ok(compare(&activations(&self.handle, c)?, &query)))
+            .collect()
     }
 
     fn implies(&self, subject: &str, object: &str) -> Result<bool, PgInferError> {

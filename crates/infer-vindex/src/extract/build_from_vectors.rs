@@ -113,7 +113,7 @@ pub fn build_vindex_from_vectors(
 
     // Write binary
     let bin_path = output_dir.join("gate_vectors.bin");
-    let mut bin_file = BufWriter::new(std::fs::File::create(&bin_path)?);
+    let mut bin_file = BufWriter::new(crate::mmap_util::create_replacing(&bin_path)?);
     let mut layer_infos: Vec<VindexLayerInfo> = Vec::new();
     let mut offset: u64 = 0;
 
@@ -157,7 +157,7 @@ pub fn build_vindex_from_vectors(
     let start = std::time::Instant::now();
 
     let embed_bin_path = output_dir.join("embeddings.bin");
-    let mut embed_out = BufWriter::new(std::fs::File::create(&embed_bin_path)?);
+    let mut embed_out = BufWriter::new(crate::mmap_util::create_replacing(&embed_bin_path)?);
 
     let embed_file = std::fs::File::open(&embed_path)?;
     let reader = BufReader::with_capacity(1 << 20, embed_file);

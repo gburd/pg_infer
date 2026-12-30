@@ -33,6 +33,7 @@ pub mod types;
 pub use transport::{BatchItem, CancelToken, CancellableClient, ClientError, Method};
 pub use types::{
     CacheStatsResponse, CapabilitiesResponse, DescribeEdge, DescribeResponse, InferPrediction,
-    InferResponse, RelationSummary, RelationsResponse, SelectResponse, SelectRow, ServerStats,
-    StatsResponse, V3KvStats, WalkHit, WalkResponse, WarmupResponse, CAPABILITIES_SCHEMA,
+    InferResponse, ModelsResponse, RelationSummary, RelationsResponse, SelectResponse, SelectRow,
+    ServedModel, ServerStats, StatsResponse, V3KvStats, WalkHit, WalkResponse, WarmupResponse,
+    CAPABILITIES_SCHEMA,
 };

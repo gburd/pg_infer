@@ -16,7 +16,7 @@
 //!
 //! Discrete helpers live in `super::build_helpers`.
 
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use infer_models::{ModelWeights, TopKEntry, WeightArray};
@@ -105,7 +105,7 @@ impl<'a> BuildContext<'a> {
     fn write_gate_vectors(&mut self) -> Result<(), VindexError> {
         self.callbacks.on_stage("gate_vectors");
         let gate_path = self.output_dir.join("gate_vectors.bin");
-        let mut gate_file = BufWriter::new(std::fs::File::create(&gate_path)?);
+        let mut gate_file = BufWriter::new(crate::mmap_util::create_replacing(&gate_path)?);
         let mut offset: u64 = 0;
 
         for layer in 0..self.num_layers {
@@ -140,7 +140,6 @@ impl<'a> BuildContext<'a> {
                             })
                             .collect();
                         let packed = crate::config::dtype::encode_ternary(&ternary_i8);
-                        use std::io::Write;
                         gate_file.write_all(&packed)?;
                         layer_bytes += packed.len() as u64;
                     } else {
@@ -163,7 +162,6 @@ impl<'a> BuildContext<'a> {
                                 })
                                 .collect();
                             let packed = crate::config::dtype::encode_ternary(&ternary_i8);
-                            use std::io::Write;
                             gate_file.write_all(&packed)?;
                             layer_bytes += packed.len() as u64;
                         } else {
@@ -202,7 +200,6 @@ impl<'a> BuildContext<'a> {
                         })
                         .collect();
                     let packed = crate::config::dtype::encode_ternary(&ternary_i8);
-                    use std::io::Write;
                     gate_file.write_all(&packed)?;
                     packed.len() as u64
                 } else {
@@ -232,7 +229,7 @@ impl<'a> BuildContext<'a> {
         let embed_path = self.output_dir.join("embeddings.bin");
         let embed_data = self.weights.embed.as_slice().unwrap();
         let embed_bytes = crate::config::dtype::encode_floats(embed_data, self.dtype);
-        std::fs::write(&embed_path, &embed_bytes)?;
+        crate::mmap_util::create_replacing(&embed_path)?.write_all(&embed_bytes)?;
         self.callbacks.on_stage_done("embeddings", 0.0);
         Ok(())
     }
