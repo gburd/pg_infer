@@ -18,19 +18,20 @@
 //! | `similar_to`        | two `GET /v1/walk` calls + overlap      |
 //! | `implies`           | one `describe` + substring check        |
 //!
-//! Feature-level introspection (`show_features`, `snapshot_features`,\n//! `feature_meta_at`, `embed`) has no server-side equivalent and returns\n//! `PgInferError::RemoteUnsupported`.  A future `/v1/features` endpoint\n//! on larql-server would let us light these up.
+//! `show_features` maps to `POST /v1/select`.  `snapshot_features` and
+//! `feature_meta_at` have no server-side equivalent, so `infer_diff` needs
+//! local models.
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use infer_client::{BatchItem, CancelToken, CancellableClient, ClientError, Method};
-use ndarray::Array1;
 
 use crate::error::PgInferError;
 
 use super::{
     Backend, CacheStats, Edge, ExplainedHit, FeatureMetaLite, FeatureRow, FeatureSnapshot, Hit,
-    LayerInfo, Prediction, RankedCandidate, RelationRow,
+    LayerInfo, Prediction, RelationRow,
 };
 
 /// Probe for a colocated larql-server on well-known UDS paths.
@@ -733,112 +734,6 @@ impl Backend for RemoteBackend {
 
     fn feature_meta_at(&self, _layer: usize, _feature: usize) -> Option<FeatureMetaLite> {
         None
-    }
-
-    fn rank(
-        &self,
-        candidates: &[String],
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<RankedCandidate>, PgInferError> {
-        // `/v1/rank` is pg_infer-local and has never existed upstream, so
-        // a capability-reporting server lets us go straight to the
-        // fallback instead of paying a 404 on every call.
-        let served = self.serves("/v1/rank") != Some(false);
-        let body = serde_json::json!({
-            "query": query,
-            "candidates": candidates,
-            "top_k": limit,
-        });
-        let remote = if served {
-            optional_endpoint(self.post_json::<infer_client::RankResponse>("/v1/rank", body))?
-        } else {
-            None
-        };
-        if let Some(resp) = remote {
-            return Ok(resp
-                .results
-                .into_iter()
-                .map(|r| RankedCandidate {
-                    index: r.index,
-                    score: r.score,
-                })
-                .collect());
-        }
-        // No server-side ranking: score each candidate with a walk and
-        // sort here.
-        let scores = self.similar_to_many(candidates, query)?;
-        let mut ranked: Vec<RankedCandidate> = scores
-            .into_iter()
-            .enumerate()
-            .map(|(i, s)| RankedCandidate { index: i, score: s })
-            .collect();
-        ranked.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        if limit > 0 && ranked.len() > limit {
-            ranked.truncate(limit);
-        }
-        Ok(ranked)
-    }
-
-    fn embed(&self, text: &str) -> Result<Array1<f32>, PgInferError> {
-        // Two hops, because `/v1/embed` takes token ids: `/v1/token/encode`
-        // to tokenize with the *server's* tokenizer, then `/v1/embed` to
-        // look up the rows. Doing it server-side matters — a remote model
-        // has no local tokenizer or embedding table here, and encoding
-        // with a different tokenizer would silently produce vectors from
-        // the wrong rows.
-        //
-        // Mean-pools multi-token input to match the local backend
-        // (`fn_similar::embed_text`): same vector for the same text
-        // regardless of backend, which `am_scan`'s HNSW query path
-        // depends on. The server has already applied `embed_scale`.
-        if self.serves("/v1/embed") == Some(false) || self.serves("/v1/token/encode") == Some(false)
-        {
-            return unsupported("embed (server serves no /v1/embed)");
-        }
-
-        // `/v1/token/encode` is a GET with a `text` query param, and the
-        // server encodes with `add_special_tokens=false` — the same call
-        // `fn_similar::embed_text` makes locally, so the token ids agree.
-        let enc: infer_client::TokenEncodeResponse =
-            self.get_json(&format!("/v1/token/encode?text={}", urlencoding(text)))?;
-        if enc.token_ids.is_empty() {
-            return Err(PgInferError::EmptyPrompt);
-        }
-
-        let resp: infer_client::EmbedResponse = self.post_json(
-            "/v1/embed",
-            serde_json::json!({ "token_ids": enc.token_ids }),
-        )?;
-
-        let mut rows = resp.residual.into_iter();
-        let Some(first) = rows.next() else {
-            return Err(PgInferError::Remote(format!(
-                "/v1/embed returned no rows for {} token(s)",
-                enc.token_ids.len()
-            )));
-        };
-        let hidden = first.len();
-        let mut acc = Array1::<f32>::from(first);
-        let mut n = 1usize;
-        for row in rows {
-            if row.len() != hidden {
-                return Err(PgInferError::Remote(format!(
-                    "/v1/embed rows disagree on width: {hidden} vs {}",
-                    row.len()
-                )));
-            }
-            acc += &Array1::from(row);
-            n += 1;
-        }
-        if n > 1 {
-            acc /= n as f32;
-        }
-        Ok(acc)
     }
 
     fn warmup(

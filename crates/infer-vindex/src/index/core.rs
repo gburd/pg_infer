@@ -74,9 +74,6 @@ pub struct VectorIndex {
     pub(crate) warmed_gates: std::sync::RwLock<Vec<Option<Vec<f32>>>>,
     pub(crate) down_features_mmap: Option<Arc<memmap2::Mmap>>,
     pub(crate) up_features_mmap: Option<Arc<memmap2::Mmap>>,
-    pub(crate) hnsw_cache: Mutex<Vec<Option<super::hnsw::HnswLayer>>>,
-    pub(crate) hnsw_enabled: std::sync::atomic::AtomicBool,
-    pub(crate) hnsw_ef_search: std::sync::atomic::AtomicUsize,
     /// Mmap'd lm_head (output projection): [vocab_size, hidden_size], f32.
     pub(crate) lm_head_mmap: Option<Arc<memmap2::Mmap>>,
     /// Mmap'd lm_head as f16 — typically the tied-embedding case where the
@@ -138,7 +135,6 @@ pub struct VectorIndex {
 
 impl Clone for VectorIndex {
     fn clone(&self) -> Self {
-        use std::sync::atomic::Ordering;
         Self {
             gate_vectors: self.gate_vectors.clone(),
             gate_mmap_bytes: self.gate_mmap_bytes.clone(),
@@ -159,13 +155,6 @@ impl Clone for VectorIndex {
             warmed_gates: std::sync::RwLock::new(vec![None; self.num_layers]),
             down_features_mmap: self.down_features_mmap.clone(),
             up_features_mmap: self.up_features_mmap.clone(),
-            hnsw_cache: Mutex::new((0..self.num_layers).map(|_| None).collect()),
-            hnsw_enabled: std::sync::atomic::AtomicBool::new(
-                self.hnsw_enabled.load(Ordering::Relaxed),
-            ),
-            hnsw_ef_search: std::sync::atomic::AtomicUsize::new(
-                self.hnsw_ef_search.load(Ordering::Relaxed),
-            ),
             lm_head_mmap: self.lm_head_mmap.clone(),
             lm_head_f16_mmap: self.lm_head_f16_mmap.clone(),
             vocab_size: self.vocab_size,
@@ -215,9 +204,6 @@ impl VectorIndex {
             warmed_gates: std::sync::RwLock::new(vec![None; num_layers]),
             down_features_mmap: None,
             up_features_mmap: None,
-            hnsw_cache: Mutex::new((0..num_layers).map(|_| None).collect()),
-            hnsw_enabled: std::sync::atomic::AtomicBool::new(false),
-            hnsw_ef_search: std::sync::atomic::AtomicUsize::new(200),
             lm_head_mmap: None,
             lm_head_f16_mmap: None,
             vocab_size: 0,
@@ -268,9 +254,6 @@ impl VectorIndex {
             warmed_gates: std::sync::RwLock::new(vec![None; num_layers]),
             down_features_mmap: None,
             up_features_mmap: None,
-            hnsw_cache: Mutex::new((0..num_layers).map(|_| None).collect()),
-            hnsw_enabled: std::sync::atomic::AtomicBool::new(false),
-            hnsw_ef_search: std::sync::atomic::AtomicUsize::new(200),
             lm_head_mmap: None,
             lm_head_f16_mmap: None,
             vocab_size: 0,

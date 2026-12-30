@@ -17,14 +17,12 @@ use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ndarray::Array1;
-
 use crate::error::PgInferError;
 
 use super::remote::RemoteBackend;
 use super::{
     Backend, CacheStats, Edge, ExplainedHit, FeatureMetaLite, FeatureRow, FeatureSnapshot, Hit,
-    LayerInfo, Prediction, RankedCandidate, RelationRow,
+    LayerInfo, Prediction, RelationRow,
 };
 
 /// A grid-routed backend: multiple servers behind round-robin dispatch.
@@ -420,21 +418,6 @@ impl Backend for GridBackend {
 
     fn feature_meta_at(&self, _layer: usize, _feature: usize) -> Option<FeatureMetaLite> {
         None
-    }
-
-    fn embed(&self, _text: &str) -> Result<Array1<f32>, PgInferError> {
-        Err(PgInferError::RemoteUnsupported {
-            operation: "embed (grid backend)".into(),
-        })
-    }
-
-    fn rank(
-        &self,
-        candidates: &[String],
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<RankedCandidate>, PgInferError> {
-        self.with_server(|s| s.rank(candidates, query, limit))
     }
 
     fn warmup(

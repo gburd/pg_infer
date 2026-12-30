@@ -9,8 +9,6 @@
 
 use std::sync::Arc;
 
-use ndarray::Array1;
-
 use crate::error::PgInferError;
 use crate::registry::ModelHandle;
 
@@ -96,8 +94,8 @@ impl Backend for MmapBackend {
         crate::fn_describe::mmap_describe_layers(&self.handle, entity, explicit_threshold)
     }
 
-    fn infer(&self, prompt: &str, top_k: usize) -> Result<Vec<Prediction>, PgInferError> {
-        crate::fn_infer::mmap_infer(&self.handle, prompt, top_k)
+    fn infer(&self, _prompt: &str, _top_k: usize) -> Result<Vec<Prediction>, PgInferError> {
+        Err(PgInferError::InferNeedsServer)
     }
 
     fn show_relations(&self) -> Result<Vec<RelationRow>, PgInferError> {
@@ -128,9 +126,5 @@ impl Backend for MmapBackend {
                 top_token: m.top_token,
                 c_score: m.c_score,
             })
-    }
-
-    fn embed(&self, text: &str) -> Result<Array1<f32>, PgInferError> {
-        crate::fn_similar::embed_text(&self.handle, text)
     }
 }

@@ -4,13 +4,6 @@ use pgrx::prelude::*;
 
 pgrx::pg_module_magic!();
 
-mod am;
-mod am_build;
-mod am_cost;
-mod am_options;
-#[allow(dead_code)]
-mod am_pages;
-mod am_scan;
 mod backend;
 mod error;
 mod fn_cache;
@@ -25,13 +18,11 @@ mod fn_walk;
 mod gucs;
 mod helpers;
 #[allow(dead_code)]
-mod hnsw;
 mod interrupt;
 mod model_mgmt;
 mod registry;
 mod relation_classify;
 #[allow(dead_code)]
-mod sq8;
 mod tracing_layer;
 
 // Bootstrap the infer schema and model registry table during CREATE EXTENSION.
@@ -323,25 +314,6 @@ mod tests {
     }
 
     #[pg_test]
-    fn test_access_method_exists() {
-        Spi::run("CREATE EXTENSION IF NOT EXISTS pg_infer").expect("CREATE EXTENSION failed");
-        let exists =
-            Spi::get_one::<bool>("SELECT EXISTS(SELECT 1 FROM pg_am WHERE amname = 'infer')")
-                .expect("query failed");
-        assert_eq!(exists, Some(true));
-    }
-
-    #[pg_test]
-    fn test_operator_class_exists() {
-        Spi::run("CREATE EXTENSION IF NOT EXISTS pg_infer").expect("CREATE EXTENSION failed");
-        let exists = Spi::get_one::<bool>(
-            "SELECT EXISTS(SELECT 1 FROM pg_opclass WHERE opcname = 'infer_text_ops')",
-        )
-        .expect("query failed");
-        assert_eq!(exists, Some(true));
-    }
-
-    #[pg_test]
     fn test_similarity_operator_exists() {
         Spi::run("CREATE EXTENSION IF NOT EXISTS pg_infer").expect("CREATE EXTENSION failed");
         let exists =
@@ -357,27 +329,5 @@ mod tests {
             Spi::get_one::<bool>("SELECT EXISTS(SELECT 1 FROM pg_operator WHERE oprname = '@>')")
                 .expect("query failed");
         assert_eq!(exists, Some(true));
-    }
-
-    #[pg_test]
-    fn test_create_index_using_infer_syntax() {
-        Spi::run("CREATE EXTENSION IF NOT EXISTS pg_infer").expect("CREATE EXTENSION failed");
-        Spi::run("CREATE TABLE test_docs (id int, title text)").expect("CREATE TABLE");
-        // Verify the parser accepts "USING infer" syntax by confirming:
-        // 1. The AM exists (parser can resolve the name)
-        let am_ok =
-            Spi::get_one::<bool>("SELECT EXISTS(SELECT 1 FROM pg_am WHERE amname = 'infer')")
-                .expect("query failed");
-        assert_eq!(am_ok, Some(true));
-        // 2. The default opclass is registered for the AM
-        let opc_ok = Spi::get_one::<bool>(
-            "SELECT EXISTS(SELECT 1 FROM pg_opclass WHERE opcname = 'infer_text_ops')",
-        )
-        .expect("query failed");
-        assert_eq!(opc_ok, Some(true));
-        // Note: Actually creating the index would require a model registered
-        // in infer.models.  The ambuild callback errors with ModelNotFound,
-        // but pgrx's error mechanism (longjmp) cannot be caught by
-        // std::panic::catch_unwind, so we don't attempt it here.
     }
 }

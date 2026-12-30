@@ -3297,50 +3297,6 @@ fn lm_head_knn_returns_top_k() {
 // HNSW INTEGRATION
 // ══════════════════════════════════════════════════════════════
 
-#[test]
-fn hnsw_enable_disable() {
-    let idx = test_index();
-    assert!(!idx.is_hnsw_enabled());
-
-    idx.enable_hnsw(100);
-    assert!(idx.is_hnsw_enabled());
-
-    idx.disable_hnsw();
-    assert!(!idx.is_hnsw_enabled());
-}
-
-#[test]
-fn hnsw_knn_produces_valid_results() {
-    let hidden = 128;
-    let features = 500;
-    let gate = Array2::from_shape_fn((features, hidden), |(r, c)| {
-        let s = (r * hidden + c) as u64;
-        let h = s.wrapping_mul(6364136223846793005).wrapping_add(1);
-        (h >> 33) as f32 / (u32::MAX as f32) * 2.0 - 1.0
-    });
-    let idx = VectorIndex::new(vec![Some(gate)], vec![None], 1, hidden);
-    let query = Array1::from_shape_fn(hidden, |i| (i as f32 * 0.1).sin());
-
-    // HNSW via VectorIndex integration
-    idx.enable_hnsw(100);
-    let hnsw = idx.gate_knn(0, &query, 10);
-    idx.disable_hnsw();
-
-    // HNSW should return valid, non-empty results with features in range
-    assert_eq!(hnsw.len(), 10, "HNSW should return requested top-K");
-    for (feat, score) in &hnsw {
-        assert!(*feat < features, "feature index out of range");
-        assert!(score.is_finite(), "score should be finite");
-    }
-    // Results should be sorted by absolute score descending
-    for w in hnsw.windows(2) {
-        assert!(
-            w[0].1.abs() >= w[1].1.abs(),
-            "results should be sorted by |score| desc"
-        );
-    }
-}
-
 // ══════════════════════════════════════════════════════════════
 // ADAPTIVE RESIDENCY
 // ══════════════════════════════════════════════════════════════

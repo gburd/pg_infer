@@ -1,7 +1,7 @@
-//! Gate KNN search — brute-force, batched, and HNSW.
+//! Gate KNN search — brute-force and batched.
 //!
 //! All gate KNN methods for VectorIndex: single-query, batched, expert-scoped,
-//! score computation, HNSW integration, and top-K selection.
+//! score computation, and top-K selection.
 
 use infer_compute::ComputeBackend;
 use ndarray::{Array1, Array2, ArrayView2};
@@ -238,13 +238,6 @@ impl VectorIndex {
         residual: &Array1<f32>,
         top_k: usize,
     ) -> Vec<(usize, f32)> {
-        // HNSW path
-        if self.hnsw_enabled.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some(results) = self.gate_knn_hnsw(layer, residual, top_k) {
-                return results;
-            }
-        }
-
         // Ternary mmap path (BitNet b1.58: no decode, no BLAS — pure add/sub)
         if self.gate_mmap_dtype == crate::config::dtype::StorageDtype::Ternary {
             if let Some(results) = self.gate_knn_ternary(layer, residual, top_k) {
@@ -801,82 +794,6 @@ impl VectorIndex {
             return Some(gate_matmul(&view, &x.view()));
         }
         None
-    }
-
-    /// Enable HNSW search. Indexes are built lazily on first query per layer.
-    ///
-    /// `ef_search`: beam width for search (50-200). Higher = better recall, slower.
-    pub fn enable_hnsw(&self, ef_search: usize) {
-        self.hnsw_enabled
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.hnsw_ef_search
-            .store(ef_search, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Disable HNSW, revert to brute-force matmul.
-    pub fn disable_hnsw(&self) {
-        self.hnsw_enabled
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Whether HNSW is currently enabled.
-    pub fn is_hnsw_enabled(&self) -> bool {
-        self.hnsw_enabled.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Get the gate vector matrix for a layer as owned contiguous f32.
-    /// Used by HNSW build which needs owned data.
-    fn gate_matrix_f32(&self, layer: usize) -> Option<(Vec<f32>, usize)> {
-        let gate = self.resolve_gate(layer)?;
-        Some((gate.data, gate.num_features))
-    }
-
-    /// Get or build the HNSW index for a layer (lazy).
-    fn get_or_build_hnsw(&self, layer: usize) -> bool {
-        let mut cache = self.hnsw_cache.lock().unwrap();
-        if cache.len() <= layer {
-            cache.resize_with(layer + 1, || None);
-        }
-        if cache[layer].is_some() {
-            return true;
-        }
-
-        // Build from gate vectors
-        if let Some((data, num_features)) = self.gate_matrix_f32(layer) {
-            let view = ArrayView2::from_shape((num_features, self.hidden_size), &data).unwrap();
-            let hnsw = super::hnsw::HnswLayer::build(&view, 8, 32);
-            cache[layer] = Some(hnsw);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Gate KNN via HNSW: graph search instead of brute-force matmul.
-    fn gate_knn_hnsw(
-        &self,
-        layer: usize,
-        residual: &Array1<f32>,
-        top_k: usize,
-    ) -> Option<Vec<(usize, f32)>> {
-        if !self.get_or_build_hnsw(layer) {
-            return None;
-        }
-
-        let ef = self
-            .hnsw_ef_search
-            .load(std::sync::atomic::Ordering::Relaxed);
-
-        // We need both the HNSW index and the vectors for search
-        let cache = self.hnsw_cache.lock().unwrap();
-        let hnsw = cache[layer].as_ref()?;
-
-        // Get gate matrix for dot product computation during search
-        let (data, num_features) = self.gate_matrix_f32(layer)?;
-        let view = ArrayView2::from_shape((num_features, self.hidden_size), &data).unwrap();
-
-        let results = hnsw.search(&view, residual, top_k, ef);
-        Some(results)
     }
 
     /// Adaptive gate KNN — automatically picks the fastest path per layer.

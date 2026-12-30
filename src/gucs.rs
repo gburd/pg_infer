@@ -44,32 +44,12 @@ pub static WALK_EMBED_MODE: GucSetting<Option<CString>> =
 pub static LOG_LEVEL: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c"info"));
 
-/// Whether to enable HNSW approximate search for gate_knn queries.
-///
-/// WARNING: HNSW can cause crashes on large models due to memory pressure.
-/// Disabled by default. Use layer sampling (infer.similarity_max_layers)
-/// for better performance without memory issues.
-pub static USE_HNSW: GucSetting<bool> = GucSetting::<bool>::new(false);
-
-/// HNSW beam width (ef_search). Higher values are more accurate but slower.
-pub static HNSW_EF_SEARCH: GucSetting<i32> = GucSetting::<i32>::new(200);
-
 /// Whether to pre-decode f16 gate vectors to f32 on model load.
 ///
 /// WARNING: Warmup decodes all layers to f32 in RAM, which can consume
 /// 2-3GB per model. Disabled by default to avoid out-of-memory crashes.
 /// Layers are decoded lazily on first use and cached.
 pub static WARMUP_ON_LOAD: GucSetting<bool> = GucSetting::<bool>::new(false);
-
-/// Whether to build HNSW indexes during model load.
-///
-/// When true, all HNSW indexes are built during `infer_create_model()`,
-/// making the first similarity query fast. When false (default), HNSW is
-/// built lazily on first use (slower first query, faster registration).
-///
-/// WARNING: Eager build can cause crashes on large models. Use layer
-/// sampling (infer.similarity_max_layers) instead for better performance.
-pub static BUILD_HNSW_ON_LOAD: GucSetting<bool> = GucSetting::<bool>::new(false);
 
 /// Maximum layers to query in similar_to() for performance.
 ///
@@ -91,26 +71,6 @@ pub static PARALLEL_SIMILARITY: GucSetting<bool> = GucSetting::<bool>::new(false
 /// models).  For Qwen 2.5 3B each decoded layer is ~112 MB, so 4 layers
 /// = ~450 MB per backend, 12 layers = ~1.3 GB.  Default: 4.
 pub static GATE_CACHE_MAX_LAYERS: GucSetting<i32> = GucSetting::<i32>::new(4);
-
-// ---------------------------------------------------------------------------
-// Phase 2 AM: HNSW index scan parameters
-// ---------------------------------------------------------------------------
-
-/// HNSW ef_search for the access method (index scan beam width).
-///
-/// Controls the accuracy/speed tradeoff during ORDER BY <~> queries
-/// through the v2 HNSW index.  Higher = more accurate but slower.
-/// This is separate from `infer.hnsw_ef_search` which controls the
-/// internal gate-level HNSW used by similar_to().
-pub static AM_HNSW_EF_SEARCH: GucSetting<i32> = GucSetting::<i32>::new(64);
-
-/// Re-rank oversampling factor for v2 index scans.
-///
-/// During a v2 HNSW scan, we retrieve ef_search * oversampling candidates
-/// from the HNSW graph, then re-rank using the full model to return the
-/// final results.  Higher values improve recall at the cost of more
-/// re-ranking work.  Default: 4.
-pub static RERANK_OVERSAMPLING: GucSetting<i32> = GucSetting::<i32>::new(4);
 
 // ---------------------------------------------------------------------------
 // Remote backend configuration
@@ -234,39 +194,10 @@ pub unsafe fn init() {
     );
 
     GucRegistry::define_bool_guc(
-        c"infer.use_hnsw",
-        c"Enable HNSW approximate search for gate queries.",
-        c"When true, gate_knn uses HNSW index for O(log N) search. Default: true.",
-        &USE_HNSW,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
-    GucRegistry::define_int_guc(
-        c"infer.hnsw_ef_search",
-        c"HNSW beam width for approximate search.",
-        c"Higher values are more accurate but slower. Default: 200.",
-        &HNSW_EF_SEARCH,
-        50,
-        500,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
-    GucRegistry::define_bool_guc(
         c"infer.warmup_on_load",
         c"Pre-decode f16 gate vectors on model load.",
         c"When true, f16 gates are decoded to f32 on first load for faster queries. Default: true.",
         &WARMUP_ON_LOAD,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
-    GucRegistry::define_bool_guc(
-        c"infer.build_hnsw_on_load",
-        c"Build HNSW indexes during model load.",
-        c"When true, HNSW is built during registration for fast first query. Default: true.",
-        &BUILD_HNSW_ON_LOAD,
         GucContext::Userset,
         GucFlags::default(),
     );
@@ -350,29 +281,6 @@ pub unsafe fn init() {
         GucContext::Suset,
         GucFlags::default(),
     );
-
-    // Phase 2 AM GUCs.
-    GucRegistry::define_int_guc(
-        c"infer.am_hnsw_ef_search",
-        c"HNSW beam width for v2 index scans.",
-        c"Controls accuracy/speed for ORDER BY <~> through the HNSW index. Default: 64.",
-        &AM_HNSW_EF_SEARCH,
-        16,
-        4096,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
-
-    GucRegistry::define_int_guc(
-        c"infer.rerank_oversampling",
-        c"Re-rank oversampling factor for v2 index scans.",
-        c"Retrieve ef_search * oversampling candidates, re-rank with full model. Default: 4.",
-        &RERANK_OVERSAMPLING,
-        1,
-        32,
-        GucContext::Userset,
-        GucFlags::default(),
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -415,24 +323,9 @@ pub fn walk_embed_mode_is_last() -> bool {
         .unwrap_or(false)
 }
 
-/// Return true if HNSW approximate search is enabled.
-pub fn use_hnsw() -> bool {
-    USE_HNSW.get()
-}
-
-/// Return the HNSW ef_search beam width.
-pub fn hnsw_ef_search() -> usize {
-    HNSW_EF_SEARCH.get() as usize
-}
-
 /// Return true if warmup-on-load is enabled.
 pub fn warmup_on_load() -> bool {
     WARMUP_ON_LOAD.get()
-}
-
-/// Return true if HNSW should be built during model load.
-pub fn build_hnsw_on_load() -> bool {
-    BUILD_HNSW_ON_LOAD.get()
 }
 
 /// Return the maximum layers to query in similar_to(). 0 = no limit.
@@ -489,18 +382,4 @@ pub fn grid_url() -> Option<String> {
 /// Return the grid poll interval as a `Duration`.
 pub fn grid_poll_interval() -> std::time::Duration {
     std::time::Duration::from_secs(GRID_POLL_INTERVAL_SECS.get().max(5) as u64)
-}
-
-// ---------------------------------------------------------------------------
-// Phase 2 AM accessors
-// ---------------------------------------------------------------------------
-
-/// Return the HNSW ef_search for v2 AM index scans.
-pub fn am_hnsw_ef_search() -> usize {
-    AM_HNSW_EF_SEARCH.get() as usize
-}
-
-/// Return the re-rank oversampling factor.
-pub fn rerank_oversampling() -> usize {
-    RERANK_OVERSAMPLING.get() as usize
 }

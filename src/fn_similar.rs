@@ -296,13 +296,11 @@ pub(crate) fn similar_to_with_precomputed(
     })
 }
 
-/// Convert a similarity score to a distance value, for `<~>` and the index
-/// access method's ordering.
+/// Convert a similarity score to a distance value for `<~>`.
 ///
-/// Strictly decreasing in `score` across the whole range a score can take,
-/// which is what the index AM relies on: ordering by distance ascending has
-/// to equal ordering by score descending, or `ORDER BY ... <~> ...` returns
-/// rows in the wrong order.
+/// Strictly decreasing in `score` across the whole range a score can take:
+/// ordering by distance ascending has to equal ordering by score descending,
+/// or `ORDER BY ... <~> ...` returns rows in the wrong order.
 ///
 /// `1 / (3 + score)` rather than the earlier `1 / (1 + score)` because
 /// [`similar_to_impl`]'s no-shared-feature fallback now returns
@@ -339,10 +337,34 @@ fn infer_similarity(a: &str, b: &str) -> Result<f64, Box<dyn std::error::Error>>
     Ok(score)
 }
 
-// Operators (<~>, <~) and COST annotations are registered in am.rs
-// as part of the unified infer_access_method SQL block.  This ensures
-// correct ordering: operators are created before the operator class
-// that references them.
+// Without a high COST the planner assumes these are as cheap as `=` and will
+// evaluate them for rows a cheaper filter would have removed.
+extension_sql!(
+    r#"
+-- Distance operator (lower = more similar).  Used with ORDER BY + LIMIT.
+CREATE OPERATOR <~> (
+    LEFTARG  = text,
+    RIGHTARG = text,
+    FUNCTION = infer_distance,
+    COMMUTATOR = <~>
+);
+
+-- Similarity score operator (higher = more similar).
+-- Used with WHERE filters: WHERE col <~ 'query' > 15.0
+CREATE OPERATOR <~ (
+    LEFTARG  = text,
+    RIGHTARG = text,
+    FUNCTION = infer_similarity,
+    COMMUTATOR = <~
+);
+
+ALTER FUNCTION infer_distance(text, text) COST 10000;
+ALTER FUNCTION infer_similarity(text, text) COST 10000;
+ALTER FUNCTION similar_to(text, text, text) COST 10000;
+"#,
+    name = "infer_similarity_operators",
+    requires = [infer_distance, infer_similarity, similar_to],
+);
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -411,16 +433,14 @@ mod tests {
             let d = score_to_distance(s);
             assert!(
                 d.is_finite() && d > 0.0,
-                "score {s} gave a distance of {d}; the index AM needs a \
-                 finite positive distance for every score"
+                "score {s} gave a distance of {d}; `<~>` needs a finite \
+                 positive distance for every score"
             );
         }
     }
 
     #[test]
     fn distance_ascending_equals_score_descending() {
-        // This is the property the index access method depends on: it orders
-        // by distance and promises the caller score order.
         let mut scores: Vec<f64> = GATE.iter().chain(FALLBACK).copied().collect();
         scores.sort_by(|a, b| b.partial_cmp(a).unwrap());
         let mut by_distance = scores.clone();

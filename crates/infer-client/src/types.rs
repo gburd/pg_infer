@@ -163,22 +163,6 @@ impl RelationSummary {
     }
 }
 
-// ── /v1/rank ──────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RankResponse {
-    #[serde(default)]
-    pub results: Vec<RankResult>,
-    #[serde(default)]
-    pub latency_ms: f64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RankResult {
-    pub index: usize,
-    pub score: f64,
-}
-
 // ── /v1/infer ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
@@ -350,30 +334,6 @@ impl CapabilitiesResponse {
     pub fn serves(&self, path: &str) -> bool {
         self.routes.iter().any(|r| r == path)
     }
-}
-
-// ── /v1/embed, /v1/token/encode ──────────────────────────────────────────────
-
-/// Response from `POST /v1/embed`.
-///
-/// `residual` is row-major `seq_len × hidden_size`. The server has already
-/// applied the model's `embed_scale`, so these rows match what a local
-/// vindex load produces for the same token ids.
-#[derive(Debug, Clone, Deserialize)]
-pub struct EmbedResponse {
-    #[serde(default)]
-    pub residual: Vec<Vec<f32>>,
-    #[serde(default)]
-    pub seq_len: usize,
-    #[serde(default)]
-    pub hidden_size: usize,
-}
-
-/// Response from `POST /v1/token/encode`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct TokenEncodeResponse {
-    #[serde(default)]
-    pub token_ids: Vec<u32>,
 }
 
 // ── /v1/select ───────────────────────────────────────────────────────────────

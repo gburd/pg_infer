@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -36,8 +36,6 @@ pub struct ModelHandle {
     pub embed_scale: f32,
     pub tokenizer: infer_vindex::tokenizers::Tokenizer,
     pub config: VindexConfig,
-    #[cfg_attr(not(feature = "inference"), allow(dead_code))]
-    pub path: PathBuf,
     backend: ModelBackend,
 }
 
@@ -366,31 +364,6 @@ pub fn load_from_path(path: &Path) -> Result<ModelHandle, PgInferError> {
         vindex.warmup();
     }
 
-    // Enable HNSW approximate search if configured.
-    if gucs::use_hnsw() {
-        vindex.enable_hnsw(gucs::hnsw_ef_search());
-
-        if gucs::build_hnsw_on_load() {
-            pgrx::log!(
-                "Building HNSW indexes for all {} layers...",
-                vindex.num_layers
-            );
-            for layer in 0..vindex.num_layers {
-                let dummy_vec = ndarray::Array1::<f32>::zeros(vindex.hidden_size);
-                let _ = vindex.gate_knn(layer, &dummy_vec, 1);
-
-                if layer > 0 && (layer + 1) % 10 == 0 {
-                    pgrx::log!(
-                        "  Built HNSW for {}/{} layers",
-                        layer + 1,
-                        vindex.num_layers
-                    );
-                }
-            }
-            pgrx::log!("HNSW build complete for all {} layers", vindex.num_layers);
-        }
-    }
-
     let config = infer_vindex::load_vindex_config(path)?;
     let (embeddings, embed_scale) = infer_vindex::load_vindex_embeddings(path)?;
     let tokenizer = infer_vindex::load_vindex_tokenizer(path)?;
@@ -400,7 +373,6 @@ pub fn load_from_path(path: &Path) -> Result<ModelHandle, PgInferError> {
         embed_scale,
         tokenizer,
         config,
-        path: path.to_path_buf(),
         backend: ModelBackend::Mmap { vindex },
     })
 }
