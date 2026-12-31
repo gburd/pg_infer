@@ -47,8 +47,8 @@
 //! changed, or we were wrong.  Fix the DTO — do not silence the check.
 
 use infer_client::{
-    CapabilitiesResponse, DescribeResponse, InferResponse, RelationsResponse,
-    StatsResponse, WarmupResponse,
+    CapabilitiesResponse, DescribeResponse, InferResponse, RelationsResponse, StatsResponse,
+    WarmupResponse,
 };
 use serde_json::{json, Map, Value};
 
