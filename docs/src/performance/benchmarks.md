@@ -6,12 +6,12 @@ Measured on 2026-12-30 on one EC2 c7i.8xlarge (32 vCPU), Fedora 43, PostgreSQL
 
 | | 0.1.8-alpha | 0.1.9-alpha |
 |---|---|---|
-| `describe('France')`, warm session | 247 ms | 39 ms |
-| private memory of a session after one `describe()` | 858 MB | 167 MB |
+| `describe('France')`, warm session | 240 ms | 40 ms |
+| private memory of a session after one `describe()` | 850 MB | 85 MB |
 
 The latencies are medians of 30 calls after 5 warm-up calls.  The two builds
-alternated over 10 runs.  Runs of the old build had medians from 244 to 248 ms,
-and runs of the new one from 39.1 to 39.6 ms.  Both returned the same rows.
+alternated over 10 runs.  Runs of the old build had medians from 236 to 241 ms,
+and runs of the new one from 39.6 to 39.9 ms.  Both returned the same rows.
 
 Single measurements of 0.1.9-alpha on the same machine:
 
