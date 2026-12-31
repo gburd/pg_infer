@@ -6,6 +6,10 @@
 
 use serde::Deserialize;
 
+/// More layers than any model has.  Callers allocate one entry per layer, and
+/// a failed allocation would abort the PostgreSQL backend.
+pub const MAX_LAYERS: usize = 4096;
+
 // ── /v1/stats ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
@@ -35,6 +39,55 @@ pub struct LayerBands {
     pub knowledge: [usize; 2],
     #[serde(default)]
     pub output: [usize; 2],
+}
+
+// ── /v1/models ────────────────────────────────────────────────────────────────
+
+/// `GET /v1/models`: an OpenAI model list with larql's extra fields.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelsResponse {
+    #[serde(default)]
+    pub data: Vec<ServedModel>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServedModel {
+    pub id: String,
+    /// Prefix of this model's routes.  Absent on servers that predate it,
+    /// which serve one model under `/v1`.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+impl ModelsResponse {
+    /// Route prefix of `wanted`, an id or alias.  `None` picks the server's
+    /// only model, and is an error when there are several.
+    pub fn route_prefix(&self, wanted: Option<&str>) -> Result<String, String> {
+        let known = || {
+            let ids: Vec<&str> = self.data.iter().map(|m| m.id.as_str()).collect();
+            ids.join(", ")
+        };
+        let model = match wanted {
+            Some(name) => self
+                .data
+                .iter()
+                .find(|m| m.id == name || m.aliases.iter().any(|a| a == name))
+                .ok_or_else(|| format!("no model '{name}' on this server; it has: {}", known()))?,
+            None => match self.data.as_slice() {
+                [only] => only,
+                [] => return Err("the server has no models loaded".into()),
+                _ => {
+                    return Err(format!(
+                        "the server has several models, so name one as server_model: {}",
+                        known()
+                    ))
+                }
+            },
+        };
+        Ok(model.path.clone().unwrap_or_else(|| "/v1".into()))
+    }
 }
 
 // ── /v1/describe ──────────────────────────────────────────────────────────────
@@ -103,6 +156,12 @@ where
 {
     let mut v = Vec::<RelationSummary>::deserialize(d)?;
     for r in &mut v {
+        if r.max_layer > MAX_LAYERS {
+            return Err(serde::de::Error::custom(format!(
+                "relation '{}' claims layer {}",
+                r.token, r.max_layer
+            )));
+        }
         r.normalize();
     }
     Ok(v)
@@ -161,22 +220,6 @@ impl RelationSummary {
             self.layers = (self.min_layer..=self.max_layer).collect();
         }
     }
-}
-
-// ── /v1/rank ──────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RankResponse {
-    #[serde(default)]
-    pub results: Vec<RankResult>,
-    #[serde(default)]
-    pub latency_ms: f64,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct RankResult {
-    pub index: usize,
-    pub score: f64,
 }
 
 // ── /v1/infer ─────────────────────────────────────────────────────────────────
@@ -350,30 +393,6 @@ impl CapabilitiesResponse {
     pub fn serves(&self, path: &str) -> bool {
         self.routes.iter().any(|r| r == path)
     }
-}
-
-// ── /v1/embed, /v1/token/encode ──────────────────────────────────────────────
-
-/// Response from `POST /v1/embed`.
-///
-/// `residual` is row-major `seq_len × hidden_size`. The server has already
-/// applied the model's `embed_scale`, so these rows match what a local
-/// vindex load produces for the same token ids.
-#[derive(Debug, Clone, Deserialize)]
-pub struct EmbedResponse {
-    #[serde(default)]
-    pub residual: Vec<Vec<f32>>,
-    #[serde(default)]
-    pub seq_len: usize,
-    #[serde(default)]
-    pub hidden_size: usize,
-}
-
-/// Response from `POST /v1/token/encode`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct TokenEncodeResponse {
-    #[serde(default)]
-    pub token_ids: Vec<u32>,
 }
 
 // ── /v1/select ───────────────────────────────────────────────────────────────

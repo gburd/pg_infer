@@ -114,7 +114,10 @@ impl VectorIndex {
         let mut result: [(&[u8], &str); 4] = [(&[], ""); 4];
         for i in 0..4 {
             let (offset, length, ref format) = manifest[base + i];
-            result[i] = (&mmap[offset..offset + length], format.as_str());
+            result[i] = (
+                mmap.get(offset..offset.checked_add(length)?)?,
+                format.as_str(),
+            );
         }
         Some(result)
     }

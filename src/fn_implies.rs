@@ -16,17 +16,18 @@ use crate::registry;
 /// SELECT implies('France', 'banana');        -- false
 /// ```
 #[pg_extern(stable, parallel_safe)]
-#[tracing::instrument(skip_all, fields(subject = subject, object = object, model = model.unwrap_or("default")))]
+#[tracing::instrument(skip_all, fields(model = model.unwrap_or("default")))]
 fn implies(
-    subject: &str,
-    object: &str,
+    subject: Option<&str>,
+    object: Option<&str>,
     model: default!(Option<&str>, "NULL"),
-) -> Result<bool, Box<dyn std::error::Error>> {
+) -> Result<Option<bool>, Box<dyn std::error::Error>> {
+    let (Some(subject), Some(object)) = (subject, object) else {
+        return Ok(None);
+    };
     let model_name = registry::resolve_model_name(model)?;
-
     let result = registry::with_backend(&model_name, |backend| backend.implies(subject, object))?;
-
-    Ok(result)
+    Ok(Some(result))
 }
 
 /// Operator function for `@>` (semantic implication).

@@ -1,8 +1,8 @@
 -- pg_infer demo script
--- Load with:  \i demo.sql   (from a psql session with pg_infer loaded)
+-- Run as a superuser, with qwen05b.vindex in the directory you name:
+--   psql -v vindex_dir=/path/to/vindexes -f demo.sql
 --
--- Requires the Qwen 0.5B vindex at ../vindexes/qwen05b.vindex
--- Start with:  cargo pgrx run pg18
+-- It drops and recreates the extension, and with it any registered models.
 
 \echo '============================================'
 \echo '  pg_infer demo — Qwen 0.5B (24 layers)'
@@ -16,14 +16,12 @@ DROP EXTENSION IF EXISTS pg_infer CASCADE;
 CREATE EXTENSION pg_infer;
 
 -- Point data_directory at the vindexes folder so relative paths resolve.
-\echo 'SET infer.data_directory TO ''/home/gburd/ws/larql/vindexes'';'
-SET infer.data_directory TO '/home/gburd/ws/larql/vindexes';
-
--- Qwen 0.5B has very weak gate activations (~0.04-0.07 max).
--- The default threshold of 5.0 is designed for larger models (8B+).
--- Use adaptive mode (threshold=0) so describe() works on this tiny model.
-\echo 'SET infer.gate_threshold = 0;  -- adaptive mode for tiny models'
-SET infer.gate_threshold = 0;
+\if :{?vindex_dir}
+\else
+\echo 'usage: psql -v vindex_dir=/path/to/vindexes -f demo.sql'
+\quit
+\endif
+SET infer.data_directory TO :'vindex_dir';
 
 ------------------------------------------------------------
 -- 1. Register the model (clean up stale data from previous runs first)
@@ -59,33 +57,33 @@ SELECT * FROM infer_show_layers() LIMIT 10;
 -- 3. describe() — What does the model know about a concept?
 ------------------------------------------------------------
 \echo ''
-\echo '--- 3. describe() — knowledge edges (adaptive threshold) ---'
+\echo '--- 3. describe() — knowledge edges ---'
 
 \echo ''
 \echo 'What does the model know about "France"?'
-\echo 'SELECT relation, target, round(confidence::numeric, 3) AS confidence, layer'
-\echo '  FROM describe(''France'') ORDER BY confidence DESC LIMIT 15;'
-SELECT relation, target, round(confidence::numeric, 3) AS confidence, layer
+\echo 'SELECT relation, target, round(gate_score::numeric, 3) AS gate_score, layer'
+\echo '  FROM describe(''France'') ORDER BY gate_score DESC LIMIT 15;'
+SELECT relation, target, round(gate_score::numeric, 3) AS gate_score, layer
   FROM describe('France')
- ORDER BY confidence DESC
+ ORDER BY gate_score DESC
  LIMIT 15;
 
 \echo ''
 \echo 'What does the model know about "Einstein"?'
-\echo 'SELECT relation, target, round(confidence::numeric, 3) AS confidence, layer'
-\echo '  FROM describe(''Einstein'') ORDER BY confidence DESC LIMIT 15;'
-SELECT relation, target, round(confidence::numeric, 3) AS confidence, layer
+\echo 'SELECT relation, target, round(gate_score::numeric, 3) AS gate_score, layer'
+\echo '  FROM describe(''Einstein'') ORDER BY gate_score DESC LIMIT 15;'
+SELECT relation, target, round(gate_score::numeric, 3) AS gate_score, layer
   FROM describe('Einstein')
- ORDER BY confidence DESC
+ ORDER BY gate_score DESC
  LIMIT 15;
 
 \echo ''
 \echo 'What does the model know about "Python"?'
-\echo 'SELECT relation, target, round(confidence::numeric, 3) AS confidence, layer'
-\echo '  FROM describe(''Python'') ORDER BY confidence DESC LIMIT 15;'
-SELECT relation, target, round(confidence::numeric, 3) AS confidence, layer
+\echo 'SELECT relation, target, round(gate_score::numeric, 3) AS gate_score, layer'
+\echo '  FROM describe(''Python'') ORDER BY gate_score DESC LIMIT 15;'
+SELECT relation, target, round(gate_score::numeric, 3) AS gate_score, layer
   FROM describe('Python')
- ORDER BY confidence DESC
+ ORDER BY gate_score DESC
  LIMIT 15;
 
 ------------------------------------------------------------
@@ -108,12 +106,12 @@ SELECT * FROM nearest_to('Python', layer => 10, top => 10);
 
 \echo ''
 \echo 'Top activations for "The capital of France is":'
-\echo 'SELECT layer, feature, round(activation::numeric, 3) AS activation, concept'
+\echo 'SELECT layer, feature, round(gate_score::numeric, 3) AS gate_score, concept'
 \echo '  FROM walk(''The capital of France is'', top => 5)'
-\echo '  ORDER BY activation DESC LIMIT 20;'
-SELECT layer, feature, round(activation::numeric, 3) AS activation, concept
+\echo '  ORDER BY gate_score DESC LIMIT 20;'
+SELECT layer, feature, round(gate_score::numeric, 3) AS gate_score, concept
   FROM walk('The capital of France is', top => 5)
- ORDER BY activation DESC
+ ORDER BY gate_score DESC
  LIMIT 20;
 
 ------------------------------------------------------------
@@ -189,21 +187,21 @@ SELECT subject, object, implies(subject, object) AS implied
 \echo '--- 11. Cross-concept comparison ---'
 \echo 'Shared knowledge edges between "Japan" and "China":'
 
-WITH japan  AS (SELECT target, confidence FROM describe('Japan')),
-     china  AS (SELECT target, confidence FROM describe('China'))
+WITH japan  AS (SELECT target, gate_score FROM describe('Japan')),
+     china  AS (SELECT target, gate_score FROM describe('China'))
 SELECT j.target,
-       round(j.confidence::numeric, 3) AS japan_score,
-       round(c.confidence::numeric, 3) AS china_score
+       round(j.gate_score::numeric, 3) AS japan_score,
+       round(c.gate_score::numeric, 3) AS china_score
   FROM japan j
   JOIN china c USING (target)
- ORDER BY j.confidence + c.confidence DESC
+ ORDER BY j.gate_score + c.gate_score DESC
  LIMIT 10;
 
 ------------------------------------------------------------
--- 12. Column index and <~> operator
+-- 12. <~> operator
 ------------------------------------------------------------
 \echo ''
-\echo '--- 12. Column index + ORDER BY <~> ---'
+\echo '--- 12. ORDER BY <~> ---'
 
 DROP TABLE IF EXISTS topics;
 CREATE TEMP TABLE topics (id serial, title text);
@@ -218,10 +216,6 @@ INSERT INTO topics (title) VALUES
     ('Cat behavior and training'),
     ('Python programming tutorial'),
     ('Space exploration missions');
-
-\echo ''
-\echo 'CREATE INDEX ON topics USING infer (title) WITH (model = ''qwen05b'');'
-CREATE INDEX ON topics USING infer (title) WITH (model = 'qwen05b');
 
 \echo ''
 \echo 'Topics closest to "artificial intelligence":'
@@ -251,8 +245,8 @@ SELECT CASE
          WHEN layer BETWEEN 19 AND 23 THEN 'output (19-23)'
        END AS band,
        count(*) AS features,
-       round(avg(activation)::numeric, 3) AS avg_activation,
-       round(max(activation)::numeric, 3) AS max_activation
+       round(avg(gate_score)::numeric, 3) AS avg_score,
+       round(max(gate_score)::numeric, 3) AS max_score
   FROM walk('Shakespeare', top => 20)
  GROUP BY 1
  ORDER BY 1;

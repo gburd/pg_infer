@@ -25,7 +25,7 @@ pub fn write_binary(
     top_k_count: usize,
 ) -> Result<usize, VindexError> {
     let path = dir.join("down_meta.bin");
-    let file = std::fs::File::create(&path)?;
+    let file = crate::mmap_util::create_replacing(&path)?;
     let mut w = BufWriter::new(file);
     let mut total = 0usize;
 
@@ -195,27 +195,35 @@ pub fn mmap_binary(
             "invalid down_meta.bin magic: 0x{magic:08X}"
         )));
     }
-    let _version = u32::from_le_bytes([mmap[4], mmap[5], mmap[6], mmap[7]]);
+    let version = u32::from_le_bytes([mmap[4], mmap[5], mmap[6], mmap[7]]);
+    if version != FORMAT_VERSION {
+        return Err(VindexError::Parse(format!(
+            "unsupported down_meta.bin version: {version}"
+        )));
+    }
     let num_layers = u32::from_le_bytes([mmap[8], mmap[9], mmap[10], mmap[11]]) as usize;
     let top_k_count = u32::from_le_bytes([mmap[12], mmap[13], mmap[14], mmap[15]]) as usize;
 
     let record_size = 8 + top_k_count * 8; // top_token_id(4) + c_score(4) + top_k*(tid(4)+logit(4))
 
     // Build offset table by scanning per-layer num_features headers
-    let mut layer_offsets = Vec::with_capacity(num_layers);
-    let mut layer_num_features = Vec::with_capacity(num_layers);
+    let mut layer_offsets = Vec::new();
+    let mut layer_num_features = Vec::new();
     let mut pos = 16usize; // after header
 
-    for _ in 0..num_layers {
-        if pos + 4 > mmap.len() {
-            break;
-        }
-        let nf =
-            u32::from_le_bytes([mmap[pos], mmap[pos + 1], mmap[pos + 2], mmap[pos + 3]]) as usize;
+    for layer in 0..num_layers {
+        let truncated =
+            || VindexError::Parse(format!("down_meta.bin is truncated at layer {layer}"));
+        let count = mmap.get(pos..pos + 4).ok_or_else(truncated)?;
+        let nf = u32::from_le_bytes([count[0], count[1], count[2], count[3]]) as usize;
         pos += 4; // skip num_features u32
         layer_offsets.push(pos); // records start here
         layer_num_features.push(nf);
-        pos += nf * record_size; // skip all records
+        pos = nf
+            .checked_mul(record_size)
+            .and_then(|bytes| pos.checked_add(bytes))
+            .filter(|end| *end <= mmap.len())
+            .ok_or_else(truncated)?;
     }
 
     Ok(crate::index::core::DownMetaMmap {

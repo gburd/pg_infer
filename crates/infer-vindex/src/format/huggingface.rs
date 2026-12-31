@@ -87,12 +87,19 @@ pub fn resolve_hf_vindex(hf_path: &str) -> Result<PathBuf, VindexError> {
         .ok_or_else(|| VindexError::Parse("cannot determine vindex directory".into()))?
         .to_path_buf();
 
-    // Download core files (needed for browse)
+    // Which files a vindex has varies, so ask the repo; a file it lists must
+    // then download, or the vindex would load with parts missing.
+    let listed = repo
+        .info()
+        .map_err(|e| VindexError::Parse(format!("cannot list hf://{repo_id}: {e}")))?;
     for filename in VINDEX_CORE_FILES {
-        if *filename == "index.json" {
-            continue; // already downloaded
+        if listed.siblings.iter().any(|f| f.rfilename == *filename) {
+            repo.get(filename).map_err(|e| {
+                VindexError::Parse(format!(
+                    "failed to download {filename} from hf://{repo_id}: {e}"
+                ))
+            })?;
         }
-        let _ = repo.get(filename); // optional file, skip if missing
     }
 
     Ok(vindex_dir)

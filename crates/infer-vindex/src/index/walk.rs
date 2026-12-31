@@ -313,7 +313,10 @@ impl VectorIndex {
         let mut out: [(&[u8], &str); 3] = [(&[], ""); 3];
         for i in 0..3 {
             let (offset, length, ref format) = manifest[base + i];
-            out[i] = (&mmap[offset..offset + length], format.as_str());
+            out[i] = (
+                mmap.get(offset..offset.checked_add(length)?)?,
+                format.as_str(),
+            );
         }
         Some(out)
     }
@@ -770,8 +773,6 @@ impl VectorIndex {
             }
         }
     }
-
-    // warmup() is in gate.rs (it's a gate cache operation)
 
     // ── Q4 gate vectors for fast KNN via infer-compute ──
 

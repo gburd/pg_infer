@@ -1,31 +1,10 @@
-//! GGML block quantization — encode/decode Q4_0, Q4_1, Q5_0, Q5_1, Q8_0.
+//! GGML block formats used inside a vindex: Q4_0, Q4_K, and Q6_K.
 //!
-//! Data format operations only:
-//! - **Dequantize**: packed bytes → f32 (GGUF loading)
-//! - **Quantize**: f32 → packed bytes (Q4_0, Q8_0 for vindex)
-//! - **Metadata**: tensor_data_size, type_name
-//!
-//! Compute operations (matvec, vecmat, GPU shaders) are in `infer-compute`.
-//! Used by GGUF model files. Each format stores blocks of 32 elements
-//! with shared scale factors.
+//! Decoding, row-level dot products, and the Q4_0 encoder.  Matrix-level
+//! compute is in `infer-compute`.
 
 use super::half::f16_to_f32;
 use crate::detect::ModelError;
-
-// GGML tensor type IDs
-pub const TYPE_F32: u32 = 0;
-pub const TYPE_F16: u32 = 1;
-pub const TYPE_Q4_0: u32 = 2;
-pub const TYPE_Q4_1: u32 = 3;
-pub const TYPE_Q8_0: u32 = 6;
-pub const TYPE_Q5_0: u32 = 8;
-pub const TYPE_Q5_1: u32 = 9;
-pub const TYPE_Q2_K: u32 = 10;
-pub const TYPE_Q3_K: u32 = 11;
-pub const TYPE_Q4_K: u32 = 12;
-pub const TYPE_Q5_K: u32 = 13;
-pub const TYPE_Q6_K: u32 = 14;
-pub const TYPE_BF16: u32 = 30;
 
 /// Validate that `data` is large enough to hold `n_elements / block_elems`
 /// blocks of `block_size` bytes, and that `n_elements` is block-aligned.
@@ -65,102 +44,6 @@ fn check_block_input(
     Ok(n_blocks)
 }
 
-/// Compute byte size for a tensor of given type and element count.
-pub fn tensor_data_size(tensor_type: u32, n_elements: usize) -> Result<usize, ModelError> {
-    match tensor_type {
-        TYPE_F32 => Ok(n_elements * 4),
-        TYPE_F16 | TYPE_BF16 => Ok(n_elements * 2),
-        TYPE_Q4_0 => Ok(n_elements / 32 * 18),
-        TYPE_Q4_1 => Ok(n_elements / 32 * 20),
-        TYPE_Q5_0 => Ok(n_elements / 32 * 22),
-        TYPE_Q5_1 => Ok(n_elements / 32 * 24),
-        TYPE_Q8_0 => Ok(n_elements / 32 * 34),
-        TYPE_Q4_K => Ok(n_elements / 256 * 144), // super-block of 256 = 144 bytes (2+2+12+128)
-        TYPE_Q6_K => Ok(n_elements / 256 * 210), // super-block of 256 = 210 bytes
-        TYPE_Q2_K => Ok(n_elements / 256 * 84),
-        TYPE_Q3_K => Ok(n_elements / 256 * 110),
-        TYPE_Q5_K => Ok(n_elements / 256 * 176),
-        other => Err(ModelError::UnsupportedDtype(format!("GGML type {other}"))),
-    }
-}
-
-/// Human-readable name for a GGML tensor type.
-pub fn type_name(tensor_type: u32) -> &'static str {
-    match tensor_type {
-        TYPE_F32 => "F32",
-        TYPE_F16 => "F16",
-        TYPE_Q4_0 => "Q4_0",
-        TYPE_Q4_1 => "Q4_1",
-        TYPE_Q8_0 => "Q8_0",
-        TYPE_Q5_0 => "Q5_0",
-        TYPE_Q5_1 => "Q5_1",
-        TYPE_Q2_K => "Q2_K",
-        TYPE_Q3_K => "Q3_K",
-        TYPE_Q4_K => "Q4_K",
-        TYPE_Q5_K => "Q5_K",
-        TYPE_Q6_K => "Q6_K",
-        TYPE_BF16 => "BF16",
-        _ => "unknown",
-    }
-}
-
-/// Dequantize raw bytes to f32 based on GGML tensor type.
-///
-/// Returns `ModelError::Parse` if `data` is too short for the requested
-/// number of elements rather than panicking on a slice OOB.
-pub fn dequantize(
-    data: &[u8],
-    tensor_type: u32,
-    n_elements: usize,
-) -> Result<Vec<f32>, ModelError> {
-    match tensor_type {
-        TYPE_F32 => {
-            let need = n_elements
-                .checked_mul(4)
-                .ok_or_else(|| ModelError::Parse(format!("F32: size overflow ({n_elements}×4)")))?;
-            if data.len() < need {
-                return Err(ModelError::Parse(format!(
-                    "F32: data too short: {} bytes < expected {need} ({n_elements} elements)",
-                    data.len()
-                )));
-            }
-            Ok(data[..need]
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect())
-        }
-        TYPE_F16 => decode_half(data, n_elements, "F16", super::half::decode_f16),
-        TYPE_BF16 => decode_half(data, n_elements, "BF16", super::half::decode_bf16),
-        TYPE_Q4_0 => dequantize_q4_0(data, n_elements),
-        TYPE_Q4_1 => dequantize_q4_1(data, n_elements),
-        TYPE_Q8_0 => dequantize_q8_0(data, n_elements),
-        TYPE_Q5_0 => dequantize_q5_0(data, n_elements),
-        TYPE_Q5_1 => dequantize_q5_1(data, n_elements),
-        TYPE_Q4_K => dequantize_q4_k(data, n_elements),
-        TYPE_Q6_K => dequantize_q6_k(data, n_elements),
-        other => Err(ModelError::UnsupportedDtype(format!("GGML type {other}"))),
-    }
-}
-
-#[inline]
-fn decode_half(
-    data: &[u8],
-    n_elements: usize,
-    name: &'static str,
-    decoder: fn(&[u8]) -> Vec<f32>,
-) -> Result<Vec<f32>, ModelError> {
-    let need = n_elements
-        .checked_mul(2)
-        .ok_or_else(|| ModelError::Parse(format!("{name}: size overflow ({n_elements}×2)")))?;
-    if data.len() < need {
-        return Err(ModelError::Parse(format!(
-            "{name}: data too short: {} bytes < expected {need} ({n_elements} elements)",
-            data.len()
-        )));
-    }
-    Ok(decoder(&data[..need]))
-}
-
 /// Q4_0: block = f16 scale (2B) + 16 bytes of 4-bit quants. 32 elements per block.
 /// Each 4-bit value is unsigned [0,15], offset by -8 to give signed [-8, 7].
 pub fn dequantize_q4_0(data: &[u8], n_elements: usize) -> Result<Vec<f32>, ModelError> {
@@ -178,108 +61,6 @@ pub fn dequantize_q4_0(data: &[u8], n_elements: usize) -> Result<Vec<f32>, Model
             let hi = ((byte >> 4) & 0x0F) as i8 - 8;
             out.push(lo as f32 * scale);
             out.push(hi as f32 * scale);
-        }
-    }
-    Ok(out)
-}
-
-/// Q4_1: block = f16 scale + f16 min + 16 bytes of 4-bit quants.
-/// value = quant * scale + min
-fn dequantize_q4_1(data: &[u8], n_elements: usize) -> Result<Vec<f32>, ModelError> {
-    let block_size = 20;
-    let n_blocks = check_block_input("Q4_1", data, n_elements, 32, block_size)?;
-    let mut out = Vec::with_capacity(n_elements);
-
-    for i in 0..n_blocks {
-        let block = &data[i * block_size..(i + 1) * block_size];
-        let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-        let min = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
-        let quants = &block[4..];
-
-        for byte in &quants[..16] {
-            let lo = (byte & 0x0F) as f32;
-            let hi = ((byte >> 4) & 0x0F) as f32;
-            out.push(lo * scale + min);
-            out.push(hi * scale + min);
-        }
-    }
-    Ok(out)
-}
-
-/// Q8_0: block = f16 scale (2B) + 32 signed int8 quants.
-fn dequantize_q8_0(data: &[u8], n_elements: usize) -> Result<Vec<f32>, ModelError> {
-    let block_size = 34;
-    let n_blocks = check_block_input("Q8_0", data, n_elements, 32, block_size)?;
-    let mut out = Vec::with_capacity(n_elements);
-
-    for i in 0..n_blocks {
-        let block = &data[i * block_size..(i + 1) * block_size];
-        let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-        let quants = &block[2..];
-
-        for &q in &quants[..32] {
-            out.push(q as i8 as f32 * scale);
-        }
-    }
-    Ok(out)
-}
-
-/// Q5_0: block = f16 scale (2B) + 4 bytes high bits + 16 bytes low nibbles. 32 elements per block.
-/// combined = lo4 | (hi1 << 4), value = (combined - 16) * scale
-pub fn dequantize_q5_0(data: &[u8], n_elements: usize) -> Result<Vec<f32>, ModelError> {
-    let block_size = 22;
-    let n_blocks = check_block_input("Q5_0", data, n_elements, 32, block_size)?;
-    let mut out = Vec::with_capacity(n_elements);
-
-    for i in 0..n_blocks {
-        let block = &data[i * block_size..(i + 1) * block_size];
-        let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-        let high_bits = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
-        let quants = &block[6..];
-
-        for (j, &byte) in quants[..16].iter().enumerate() {
-            let lo_lo4 = byte & 0x0F;
-            let hi_lo4 = (byte >> 4) & 0x0F;
-
-            let lo_hi1 = ((high_bits >> (j * 2)) & 1) as u8;
-            let hi_hi1 = ((high_bits >> (j * 2 + 1)) & 1) as u8;
-
-            let lo_combined = lo_lo4 | (lo_hi1 << 4);
-            let hi_combined = hi_lo4 | (hi_hi1 << 4);
-
-            out.push((lo_combined as i32 - 16) as f32 * scale);
-            out.push((hi_combined as i32 - 16) as f32 * scale);
-        }
-    }
-    Ok(out)
-}
-
-/// Q5_1: block = f16 scale (2B) + f16 min (2B) + 4 bytes high bits + 16 bytes low nibbles.
-/// combined = lo4 | (hi1 << 4), value = combined * scale + min
-pub fn dequantize_q5_1(data: &[u8], n_elements: usize) -> Result<Vec<f32>, ModelError> {
-    let block_size = 24;
-    let n_blocks = check_block_input("Q5_1", data, n_elements, 32, block_size)?;
-    let mut out = Vec::with_capacity(n_elements);
-
-    for i in 0..n_blocks {
-        let block = &data[i * block_size..(i + 1) * block_size];
-        let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-        let min = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
-        let high_bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
-        let quants = &block[8..];
-
-        for (j, &byte) in quants[..16].iter().enumerate() {
-            let lo_lo4 = byte & 0x0F;
-            let hi_lo4 = (byte >> 4) & 0x0F;
-
-            let lo_hi1 = ((high_bits >> (j * 2)) & 1) as u8;
-            let hi_hi1 = ((high_bits >> (j * 2 + 1)) & 1) as u8;
-
-            let lo_combined = lo_lo4 | (lo_hi1 << 4);
-            let hi_combined = hi_lo4 | (hi_hi1 << 4);
-
-            out.push(lo_combined as f32 * scale + min);
-            out.push(hi_combined as f32 * scale + min);
         }
     }
     Ok(out)
@@ -860,35 +641,6 @@ pub fn quantize_q4_0(data: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Quantize f32 values to Q8_0 format.
-/// Input must be a multiple of 32 elements.
-/// Output: 34 bytes per block (f16 scale + 32 signed int8 quants).
-pub fn quantize_q8_0(data: &[f32]) -> Vec<u8> {
-    assert!(
-        data.len().is_multiple_of(32),
-        "Q8_0: element count must be multiple of 32"
-    );
-    let n_blocks = data.len() / 32;
-    let mut out = Vec::with_capacity(n_blocks * 34);
-
-    for i in 0..n_blocks {
-        let block = &data[i * 32..(i + 1) * 32];
-
-        let amax = block.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-        let scale = amax / 127.0;
-        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-
-        let scale_f16 = super::half::f32_to_f16(scale);
-        out.extend_from_slice(&scale_f16.to_le_bytes());
-
-        for &val in &block[..32] {
-            let q = (val * inv_scale).round().clamp(-128.0, 127.0) as i8;
-            out.push(q as u8);
-        }
-    }
-    out
-}
-
 // Compute operations (matvec, vecmat, NEON kernels) moved to infer-compute.
 // See: crates/infer-compute/src/cpu/ops/
 
@@ -932,185 +684,15 @@ mod tests {
 
     // ── Q4_1 ──
 
-    #[test]
-    fn q4_1_basic() {
-        // Scale=1.0, min=0.5, quants=0x00 → lo=0*1+0.5=0.5, hi=0*1+0.5=0.5
-        let mut block = vec![0x00, 0x3C, 0x00, 0x38]; // scale=1.0, min=0.5
-        block.extend_from_slice(&[0x00; 16]);
-        let result = dequantize_q4_1(&block, 32).unwrap();
-        assert!((result[0] - 0.5).abs() < 0.01);
-    }
-
-    #[test]
-    fn q4_1_with_offset() {
-        // Scale=2.0, min=-1.0, quants=0x31 → lo=1*2-1=1, hi=3*2-1=5
-        let mut block = vec![0x00, 0x40, 0x00, 0xBC]; // scale=2.0, min=-1.0
-        block.extend_from_slice(&[0x31; 16]);
-        let result = dequantize_q4_1(&block, 32).unwrap();
-        assert!((result[0] - 1.0).abs() < 0.01);
-        assert!((result[1] - 5.0).abs() < 0.01);
-    }
-
     // ── Q8_0 ──
-
-    #[test]
-    fn q8_0_basic() {
-        let mut block = vec![0x00, 0x38]; // f16 scale = 0.5
-        for _ in 0..16 {
-            block.push(2u8); // +2 → 2*0.5 = 1.0
-            block.push(0xFEu8); // -2 as i8 → -2*0.5 = -1.0
-        }
-        let result = dequantize_q8_0(&block, 32).unwrap();
-        assert!((result[0] - 1.0).abs() < 0.01);
-        assert!((result[1] - (-1.0)).abs() < 0.01);
-    }
-
-    #[test]
-    fn q8_0_zero_scale() {
-        let mut block = vec![0x00, 0x00]; // scale = 0
-        block.extend_from_slice(&[127u8; 32]); // max int8
-        let result = dequantize_q8_0(&block, 32).unwrap();
-        assert!(result.iter().all(|&v| v == 0.0));
-    }
-
-    #[test]
-    fn q8_0_full_range() {
-        let mut block = vec![0x00, 0x3C]; // scale = 1.0
-        block.push(127); // max positive
-        block.push(0x81); // -127 as i8
-        block.extend_from_slice(&[0u8; 30]); // rest zeros
-        let result = dequantize_q8_0(&block, 32).unwrap();
-        assert!((result[0] - 127.0).abs() < 0.01);
-        assert!((result[1] - (-127.0)).abs() < 0.01);
-        assert!((result[2] - 0.0).abs() < 0.01);
-    }
 
     // ── Type metadata ──
 
-    #[test]
-    fn tensor_sizes() {
-        assert_eq!(tensor_data_size(TYPE_F32, 32).unwrap(), 128);
-        assert_eq!(tensor_data_size(TYPE_F16, 32).unwrap(), 64);
-        assert_eq!(tensor_data_size(TYPE_Q4_0, 32).unwrap(), 18);
-        assert_eq!(tensor_data_size(TYPE_Q4_1, 32).unwrap(), 20);
-        assert_eq!(tensor_data_size(TYPE_Q8_0, 32).unwrap(), 34);
-    }
-
-    #[test]
-    fn type_names() {
-        assert_eq!(type_name(TYPE_F32), "F32");
-        assert_eq!(type_name(TYPE_Q4_0), "Q4_0");
-        assert_eq!(type_name(TYPE_Q8_0), "Q8_0");
-        assert_eq!(type_name(99), "unknown");
-    }
-
     // ── F32 passthrough ──
-
-    #[test]
-    fn f32_passthrough() {
-        let data: Vec<u8> = [1.0f32, -2.0, 3.0]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let result = dequantize(&data, TYPE_F32, 3).unwrap();
-        assert_eq!(result, vec![1.0, -2.0, 3.0]);
-    }
 
     // ── Q5_0 ──
 
-    #[test]
-    fn q5_0_basic() {
-        // scale=1.0, high_bits=0, quants=0x88 → lo4=8, hi4=8, hi1=0
-        // combined=8, value=(8-16)*1.0=-8.0
-        let mut block = vec![0x00, 0x3C]; // f16 1.0
-        block.extend_from_slice(&[0x00; 4]); // high bits all zero
-        block.extend_from_slice(&[0x88; 16]); // quants
-        let result = dequantize_q5_0(&block, 32).unwrap();
-        assert_eq!(result.len(), 32);
-        assert!((result[0] - (-8.0)).abs() < 0.01);
-        assert!((result[1] - (-8.0)).abs() < 0.01);
-    }
-
-    #[test]
-    fn q5_0_with_high_bits() {
-        // scale=1.0, high_bits=0xFFFFFFFF (all 1), quants=0x00
-        // lo4=0, hi1=1, combined=0|16=16, value=(16-16)*1.0=0.0
-        let mut block = vec![0x00, 0x3C]; // f16 1.0
-        block.extend_from_slice(&[0xFF; 4]); // high bits all one
-        block.extend_from_slice(&[0x00; 16]); // quants all zero nibbles
-        let result = dequantize_q5_0(&block, 32).unwrap();
-        assert_eq!(result.len(), 32);
-        assert!((result[0] - 0.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn q5_0_mixed() {
-        // scale=2.0, high_bits=0x00000001 (bit 0 set), quants[0]=0x53
-        // element 0: lo4=3, hi1=bit0=1, combined=3|16=19, value=(19-16)*2=6.0
-        // element 1: lo4=5, hi1=bit1=0, combined=5, value=(5-16)*2=-22.0
-        let mut block = vec![0x00, 0x40]; // f16 2.0
-        block.extend_from_slice(&0x00000001u32.to_le_bytes()); // high bits
-        block.push(0x53); // quants[0]: lo=3, hi=5
-        block.extend_from_slice(&[0x00; 15]); // rest zero
-        let result = dequantize_q5_0(&block, 32).unwrap();
-        assert!((result[0] - 6.0).abs() < 0.01);
-        assert!((result[1] - (-22.0)).abs() < 0.01);
-    }
-
-    #[test]
-    fn q5_0_zero_scale() {
-        let mut block = vec![0x00, 0x00]; // scale=0
-        block.extend_from_slice(&[0xFF; 4]);
-        block.extend_from_slice(&[0xFF; 16]);
-        let result = dequantize_q5_0(&block, 32).unwrap();
-        assert!(result.iter().all(|&v| v == 0.0));
-    }
-
     // ── Q5_1 ──
-
-    #[test]
-    fn q5_1_basic() {
-        // scale=1.0, min=0.5, high_bits=0, quants=0x00
-        // combined=0, value=0*1.0+0.5=0.5
-        let mut block = vec![0x00, 0x3C, 0x00, 0x38]; // scale=1.0, min=0.5
-        block.extend_from_slice(&[0x00; 4]); // high bits
-        block.extend_from_slice(&[0x00; 16]); // quants
-        let result = dequantize_q5_1(&block, 32).unwrap();
-        assert_eq!(result.len(), 32);
-        assert!((result[0] - 0.5).abs() < 0.01);
-    }
-
-    #[test]
-    fn q5_1_with_high_bits() {
-        // scale=2.0, min=1.0, high_bits=0xFFFFFFFF, quants=0xFF
-        // lo4=15, hi1=1, combined=15|16=31, value=31*2.0+1.0=63.0
-        let mut block = vec![0x00, 0x40, 0x00, 0x3C]; // scale=2.0, min=1.0
-        block.extend_from_slice(&[0xFF; 4]); // high bits all one
-        block.extend_from_slice(&[0xFF; 16]); // quants all 0xF nibbles
-        let result = dequantize_q5_1(&block, 32).unwrap();
-        assert!((result[0] - 63.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn q5_1_via_dequantize() {
-        // Verify dispatch works through the main dequantize() function
-        let mut block = vec![0x00, 0x3C, 0x00, 0x00]; // scale=1.0, min=0.0
-        block.extend_from_slice(&[0x00; 4]); // high bits zero
-        block.extend_from_slice(&[0x33; 16]); // lo=3, hi=3, combined=3
-        let result = dequantize(&block, TYPE_Q5_1, 32).unwrap();
-        assert!((result[0] - 3.0).abs() < 0.01);
-        assert!((result[1] - 3.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn q5_0_via_dequantize() {
-        // Verify dispatch works through the main dequantize() function
-        let mut block = vec![0x00, 0x3C]; // scale=1.0
-        block.extend_from_slice(&[0x00; 4]); // high bits zero
-        block.extend_from_slice(&[0x88; 16]); // lo=8,hi=8, combined=8, value=(8-16)=-8
-        let result = dequantize(&block, TYPE_Q5_0, 32).unwrap();
-        assert!((result[0] - (-8.0)).abs() < 0.01);
-    }
 
     // ── Q6_K row_dot NEON ≡ scalar ──
 
@@ -1184,27 +766,6 @@ mod tests {
     }
 
     #[test]
-    fn q4_1_rejects_short_buffer() {
-        assert_short_buffer(dequantize(&[0u8; 4], TYPE_Q4_1, 32), "Q4_1");
-    }
-
-    #[test]
-    fn q8_0_rejects_short_buffer() {
-        // 64 elements = 2 blocks × 34 bytes = 68; give 40.
-        assert_short_buffer(dequantize(&[0u8; 40], TYPE_Q8_0, 64), "Q8_0");
-    }
-
-    #[test]
-    fn q5_0_rejects_short_buffer() {
-        assert_short_buffer(dequantize_q5_0(&[0u8; 10], 32), "Q5_0");
-    }
-
-    #[test]
-    fn q5_1_rejects_short_buffer() {
-        assert_short_buffer(dequantize_q5_1(&[0u8; 10], 32), "Q5_1");
-    }
-
-    #[test]
     fn q4_k_rejects_short_buffer() {
         // 256 elements = 1 super-block = 144 bytes; give 100.
         assert_short_buffer(dequantize_q4_k(&[0u8; 100], 256), "Q4_K");
@@ -1235,43 +796,6 @@ mod tests {
                 assert!(msg.contains("not a multiple of 256"), "got: {msg}");
             }
             other => panic!("expected Parse error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn passthrough_f32_rejects_short_buffer() {
-        // 8 elements = 32 bytes; give 20.
-        match dequantize(&[0u8; 20], TYPE_F32, 8) {
-            Err(ModelError::Parse(msg)) => assert!(msg.contains("F32"), "got: {msg}"),
-            other => panic!("expected Parse error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn passthrough_f16_rejects_short_buffer() {
-        // 8 elements = 16 bytes; give 10.
-        match dequantize(&[0u8; 10], TYPE_F16, 8) {
-            Err(ModelError::Parse(msg)) => assert!(msg.contains("F16"), "got: {msg}"),
-            other => panic!("expected Parse error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn passthrough_bf16_rejects_short_buffer() {
-        match dequantize(&[0u8; 10], TYPE_BF16, 8) {
-            Err(ModelError::Parse(msg)) => assert!(msg.contains("BF16"), "got: {msg}"),
-            other => panic!("expected Parse error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn empty_input_ok_when_zero_elements() {
-        // Zero-element tensor should succeed with empty output across all block types.
-        for &ty in &[
-            TYPE_Q4_0, TYPE_Q4_1, TYPE_Q8_0, TYPE_Q5_0, TYPE_Q5_1, TYPE_Q4_K, TYPE_Q6_K,
-        ] {
-            let out = dequantize(&[], ty, 0).unwrap_or_else(|e| panic!("type {ty} failed: {e:?}"));
-            assert!(out.is_empty(), "type {ty} produced {} elements", out.len());
         }
     }
 
@@ -1306,88 +830,7 @@ mod tests {
         assert!(round.iter().all(|&v| v == 0.0));
     }
 
-    #[test]
-    fn q8_0_round_trip_precise() {
-        // Q8_0 has 127 steps — 2 decimal places should survive cleanly.
-        let vals: Vec<f32> = (0..64).map(|i| ((i as f32 - 32.0) * 0.013).sin()).collect();
-        let packed = quantize_q8_0(&vals);
-        assert_eq!(packed.len(), 2 * 34);
-        let round = dequantize_q8_0(&packed, 64).unwrap();
-        // Per-block amax / 127 ≤ 1/127 ≈ 0.008, so round-trip error < 0.004.
-        for (i, (v, r)) in vals.iter().zip(&round).enumerate() {
-            assert!((v - r).abs() < 0.01, "idx {i}: v={v} r={r}");
-        }
-    }
-
-    #[test]
-    fn q8_0_round_trip_edges() {
-        // Values hitting the ±127/scale clamp edges. Scale is stored as f16
-        // (11-bit mantissa), so allow ~1e-3 for the quantized representation
-        // of ±1.0 after the f16-scale precision loss.
-        let mut vals = Vec::with_capacity(32);
-        for _ in 0..16 {
-            vals.push(1.0);
-            vals.push(-1.0);
-        }
-        let packed = quantize_q8_0(&vals);
-        let round = dequantize_q8_0(&packed, 32).unwrap();
-        for (i, (v, r)) in vals.iter().zip(&round).enumerate() {
-            assert!((v - r).abs() < 1e-3, "idx {i}: v={v} r={r}");
-        }
-    }
-
     // ── Dispatch coverage via dequantize() for the K-quants and Q4_0 ──
-
-    #[test]
-    fn q4_0_via_dequantize() {
-        let vals: Vec<f32> = (0..32).map(|i| (i as f32 - 15.5) * 0.05).collect();
-        let packed = quantize_q4_0(&vals);
-        let round = dequantize(&packed, TYPE_Q4_0, 32).unwrap();
-        assert_eq!(round.len(), 32);
-    }
-
-    #[test]
-    fn q8_0_via_dequantize() {
-        let vals: Vec<f32> = (0..32).map(|i| (i as f32) * 0.01).collect();
-        let packed = quantize_q8_0(&vals);
-        let round = dequantize(&packed, TYPE_Q8_0, 32).unwrap();
-        assert_eq!(round.len(), 32);
-        // Matches in-module Q8_0 path exactly.
-        let direct = dequantize_q8_0(&packed, 32).unwrap();
-        assert_eq!(round, direct);
-    }
-
-    #[test]
-    fn q4_k_via_dequantize_roundtrips_to_known_output() {
-        // Build a 144-byte Q4K block with scale 1.0, min 0.0, all sub-scales=1,
-        // sub-mins=0, nibbles = low nibble index 0..7 repeated — check shape,
-        // not exact values (the scale/min packing is lossy).
-        let mut block = vec![0u8; 144];
-        block[0] = 0x00;
-        block[1] = 0x3C; // d = 1.0 (f16)
-        block[2] = 0x00;
-        block[3] = 0x00; // dmin = 0.0
-                         // bytes 4..16: scales[0..4] = 1, mins[0..4] = 0 (low 6 bits only)
-        for s in &mut block[4..8] {
-            *s = 0x01;
-        }
-        for _m in &mut block[8..12] { /* mins lo = 0 */ }
-        // Leave scales[4..8] = 0 (high nibble carrier) and quants zero.
-        let out = dequantize(&block, TYPE_Q4_K, 256).unwrap();
-        assert_eq!(out.len(), 256);
-        // First 128 elements use scales[0..4] = 1 so decoded = 0 (nibbles zero).
-        // Remaining 128 use scales[4..8] = 0 so also zero.
-        assert!(out.iter().all(|&v| v == 0.0));
-    }
-
-    #[test]
-    fn q6_k_via_dequantize() {
-        // Dispatch-path check — uses the single-block synth helper.
-        let block = synth_q6k_block(99);
-        let direct = dequantize_q6_k(&block, 256).unwrap();
-        let dispatched = dequantize(&block, TYPE_Q6_K, 256).unwrap();
-        assert_eq!(direct, dispatched);
-    }
 
     #[test]
     fn q6k_row_dot_matches_dequantized_dot() {

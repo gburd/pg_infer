@@ -2,7 +2,6 @@
 //!
 //! Implements LARQL's `SELECT ... NEAREST TO <entity> AT LAYER <n>`.
 
-use ndarray::Array1;
 use pgrx::prelude::*;
 
 use crate::error::PgInferError;
@@ -20,7 +19,7 @@ use crate::registry;
 /// ```
 #[pg_extern(stable, parallel_safe)]
 fn nearest_to(
-    entity: &str,
+    entity: Option<&str>,
     layer: i32,
     top: default!(Option<i32>, "NULL"),
     model: default!(Option<&str>, "NULL"),
@@ -36,8 +35,11 @@ fn nearest_to(
     >,
     Box<dyn std::error::Error>,
 > {
+    let Some(entity) = entity else {
+        return Ok(TableIterator::new(Vec::new()));
+    };
     let model_name = registry::resolve_model_name(model)?;
-    let top_k = top.unwrap_or(20) as usize;
+    let top_k = helpers::row_limit(top, 20)?;
     let layer_idx = layer as usize;
 
     let rows = registry::with_backend(&model_name, |backend| {
@@ -64,34 +66,8 @@ pub(crate) fn mmap_nearest_to(
         )));
     }
 
-    // 1. Tokenize entity, compute average token embedding (scaled).
-    let encoding = handle
-        .tokenizer
-        .encode(entity, false)
-        .map_err(|e| PgInferError::Tokenize(e.to_string()))?;
-    let token_ids: Vec<u32> = encoding.get_ids().to_vec();
-
-    if token_ids.is_empty() {
-        return Err(PgInferError::EmptyPrompt);
-    }
-
-    let hidden = handle.config.hidden_size;
-    let query: Array1<f32> = if token_ids.len() == 1 {
-        handle
-            .embeddings
-            .row(token_ids[0] as usize)
-            .mapv(|v| v * handle.embed_scale)
-    } else {
-        let mut avg = Array1::<f32>::zeros(hidden);
-        for &tok in &token_ids {
-            avg += &handle
-                .embeddings
-                .row(tok as usize)
-                .mapv(|v| v * handle.embed_scale);
-        }
-        avg /= token_ids.len() as f32;
-        avg
-    };
+    // 1. Embed the entity.
+    let query = crate::fn_similar::embed_text(handle, entity)?;
 
     // 2. gate_knn at the specified layer.
     let hits = handle.gate_knn(layer, &query, top_k);

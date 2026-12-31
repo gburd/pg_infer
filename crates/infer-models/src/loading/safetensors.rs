@@ -1,4 +1,4 @@
-//! Model loading — safetensors, MLX, GGUF → ModelWeights.
+//! Model loading — safetensors, MLX → ModelWeights.
 //!
 //! Handles dtype conversion (f16, bf16 → f32), HuggingFace cache resolution,
 //! and architecture detection.
@@ -41,14 +41,8 @@ pub fn load_model_dir_walk_only(path: impl AsRef<Path>) -> Result<ModelWeights, 
     load_model_dir_filtered(path, is_ffn_tensor)
 }
 
-/// Load model weights from a directory or file.
-///
-/// Auto-detects the format:
-/// - Directory with `.safetensors` files → safetensors loading
-/// - Directory with `.gguf` file → GGUF loading (dequantized to f32)
-/// - Single `.gguf` file → GGUF loading
-///
-/// Detects architecture from config.json (safetensors) or GGUF metadata.
+/// Load safetensors weights (or MLX, which uses the same files) from a
+/// directory, taking the architecture from its config.json.
 pub fn load_model_dir(path: impl AsRef<Path>) -> Result<ModelWeights, ModelError> {
     load_model_dir_filtered(path, |_| false)
 }
@@ -62,32 +56,8 @@ pub fn load_model_dir_filtered(
 ) -> Result<ModelWeights, ModelError> {
     let path = path.as_ref();
 
-    // Single GGUF file
-    if path.is_file() {
-        if path.extension().is_some_and(|ext| ext == "gguf") {
-            return super::gguf::load_gguf(path);
-        }
-        return Err(ModelError::NotADirectory(path.to_path_buf()));
-    }
-
     if !path.is_dir() {
         return Err(ModelError::NotADirectory(path.to_path_buf()));
-    }
-
-    // Check for GGUF files in directory
-    let gguf_files: Vec<PathBuf> = std::fs::read_dir(path)?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "gguf"))
-        .collect();
-
-    if !gguf_files.is_empty() {
-        // Use the first (or largest) GGUF file
-        let gguf_path = gguf_files
-            .into_iter()
-            .max_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
-            .unwrap();
-        return super::gguf::load_gguf(&gguf_path);
     }
 
     // Safetensors loading (also handles MLX format — same files, sometimes in weights/ subdir)
@@ -243,17 +213,12 @@ pub fn load_model_dir_filtered(
     })
 }
 
-/// Resolve a HuggingFace model ID or path to a local directory or GGUF file.
+/// Resolve a HuggingFace model ID or path to a local directory.
 pub fn resolve_model_path(model: &str) -> Result<PathBuf, ModelError> {
     let path = PathBuf::from(model);
     if path.is_dir() {
         return Ok(path);
     }
-    // Single GGUF file
-    if path.is_file() && path.extension().is_some_and(|ext| ext == "gguf") {
-        return Ok(path);
-    }
-
     // Try HuggingFace cache
     let cache_name = format!("models--{}", model.replace('/', "--"));
     let home = std::env::var("HOME")

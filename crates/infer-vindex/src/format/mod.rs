@@ -1,5 +1,5 @@
 //! File format I/O — vindex loading, saving, checksums, HuggingFace.
-//! Model loading (safetensors/GGUF) is in infer-models.
+//! Model loading (safetensors) is in infer-models.
 
 pub mod checksums;
 pub mod down_meta;

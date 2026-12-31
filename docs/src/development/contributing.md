@@ -1,130 +1,50 @@
 # Contributing
 
-Build instructions, test commands, and development workflow for pg_infer.
+## Setup
 
-## Prerequisites
-
-| Tool | Version | Notes |
-|------|---------|-------|
-| Rust | 1.80+ | `rustup update stable` |
-| PostgreSQL | 18+ | Development headers required |
-| pgrx | 0.17 | `cargo install cargo-pgrx --version 0.17` |
-| cargo-pgrx init | -- | `cargo pgrx init --pg18 $(which pg_config)` |
-
-## Building
-
-### Build the Extension
+You need Rust 1.96 or later, clang, OpenBLAS, and PostgreSQL 18 or 19 with
+its development headers.
 
 ```sh
-# Development build (faster compile, debug symbols):
-cargo pgrx run pg18
-
-# Release build (optimized, for benchmarking):
-cargo pgrx install --release
+cargo install cargo-pgrx --version 0.19.4 --locked
+cargo pgrx init --pg18 $(which pg_config)
 ```
 
-### Build larql-server (for remote/grid testing)
+`nix develop` (PostgreSQL 18) and `nix develop .#pg19` provide all of it.
+
+`cargo pgrx init --pg19 download` fetches 19rc2.  To test the release, build or
+install 19.0 and pass its `pg_config`.
+
+## Checks
 
 ```sh
-cd _/larql
-cargo build --release -p larql-server
-cp target/release/larql-server /usr/local/bin/
-```
-
-## Crate Structure
-
-```
-pg_infer/                  PostgreSQL extension (pgrx)
-  crates/
-    infer-core/            Core types, vindex loading, gate-KNN
-    infer-inference/       Full forward pass (optional, "inference" feature)
-    infer-compute/         SIMD kernels: dequant, f16<->f32, dot products
-    infer-vindex/          Vindex format parser, mmap management
-    infer-models/          Model architecture detection from GGUF
-    infer-client/          HTTP client for remote/grid backends
-```
-
-## Running Tests
-
-```sh
-# All unit tests:
-cargo test --all
-
-# Specific crate:
-cargo test -p infer-core
-cargo test -p infer-client
-cargo test -p infer-compute
-
-# With the inference feature (heavy dependencies):
-cargo test --features inference
-
-# Extension integration tests (requires PostgreSQL):
+cargo fmt --all -- --check
+cargo clippy --workspace --exclude pg_infer -- -D warnings
+cargo clippy -p pg_infer -- -D warnings
+cargo test --workspace --exclude pg_infer
 cargo pgrx test pg18
-
-# Client wire-contract tests (mock server):
-cargo test -p infer-client
-
-# Live server integration test:
-LARQL_SERVER=/usr/local/bin/larql-server \
-LARQL_VINDEX=/data/model.vindex \
-PGDATABASE=test \
-bash scripts/live_server_test.sh
+ci/schema.sh --check
 ```
 
-## Development Workflow
+The extension tests in `src/lib.rs` write a two-layer model by hand and query it
+through SQL.  Extend them for anything that changes a result.
 
-### Adding a New SQL Function
+`crates/infer-client/tests/openapi_contract.rs` checks our types against
+larql-server's own OpenAPI document.  `scripts/live_server_test.sh` runs against
+a real server.
 
-1. Create the function in `src/fn_<name>.rs`
-2. Register it with `#[pg_extern]` (pgrx macro)
-3. Add it to the SQL migration file
-4. Write a test in the same file or `tests/`
-5. Run `cargo pgrx test pg18`
+## Changing SQL objects
 
-### Adding a New GUC
+`sql/pg_infer--<version>.sql` is generated.  Run `ci/schema.sh` after changing a
+function or an `extension_sql!` block.
 
-1. Define the GUC in `src/gucs.rs`
-2. Register it in `_PG_init()`
-3. Add documentation to `docs/src/operations/tuning.md`
-4. Write a test verifying the default and bounds
+## Releasing
 
-### Modifying the Wire Protocol
+1. Set the version in `Cargo.toml`, `META.json`, `pg_infer.control`, and
+   `docs/src/deployment/docker.md`, and rename the file in `sql/`.
+2. Add a section to [Versioning](../compatibility/versioning.md).
+3. Tag `v<version>` and push the tag to GitHub, which builds the binaries,
+   tests them on Debian and Ubuntu, and publishes to PGXN.
 
-1. Update types in `crates/infer-client/src/types.rs`
-2. Update mock server in `crates/infer-client/src/mock.rs`
-3. Run `cargo test -p infer-client`
-4. Update [compatibility documentation](../compatibility/versioning.md)
-
-## Code Style
-
-- Follow `cargo fmt` and `cargo clippy`
-- Use `unsafe` only in SIMD kernels (`infer-compute`) with safety comments
-- PostgreSQL-facing code uses pgrx idioms (SPI, GUC macros, `#[pg_extern]`)
-- Internal crates use standard Rust patterns
-
-## Benchmarking
-
-```sh
-# Apply benchmark schema:
-psql -d test -f benches/schema.sql
-
-# Single-call workload:
-pgbench -n -c 1  -T 30 -f benches/pgbench_similar_to.sql
-pgbench -n -c 32 -T 60 -f benches/pgbench_similar_to.sql
-
-# Table-scan re-ranking:
-pgbench -n -c 1  -T 30 -f benches/pgbench_semantic_rerank.sql
-pgbench -n -c 32 -T 60 -f benches/pgbench_semantic_rerank.sql
-```
-
-See [Benchmarks](../performance/benchmarks.md) for expected results and methodology.
-
-## Architecture Overview
-
-For a detailed understanding of the system design, see [Architecture](../architecture.md).
-
-Key concepts:
-- **Vindex**: On-disk interpretability data (gate vectors + feature metadata)
-- **Gate KNN**: Core query primitive (find top-K activated features for a residual)
-- **Backend**: Abstraction over local/remote/grid execution
-- **Access Method**: PostgreSQL custom AM for `ORDER BY <~>` index scans
+`ci/build-release.sh` and `ci/test-release.sh` run the same steps in a
+container on your machine.

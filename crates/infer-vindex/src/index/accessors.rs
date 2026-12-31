@@ -1,6 +1,6 @@
 //! `VectorIndex` metadata + gate-vector accessors and one-time setup.
 //!
-//! Pulls the read-only getters and `warmup` out of `gate.rs` so the
+//! Pulls the read-only getters out of `gate.rs` so the
 //! KNN-dispatch file stays focused on hot-path search code.
 //!
 //! - `feature_meta`, `down_meta_at`, `loaded_layers`, `num_features`,
@@ -8,8 +8,6 @@
 //!   metadata readers (heap + mmap aware).
 //! - `gate_vector`, `gate_vectors_at`, `gate_vectors_flat`:
 //!   raw gate-matrix accessors (heap + mmap, single-row + bulk).
-//! - `warmup`: pre-decode f16 mmap to f32 once so per-query KNN avoids
-//!   re-decoding on every dispatch.
 
 use ndarray::Array2;
 
@@ -46,6 +44,12 @@ impl VectorIndex {
             }
         }
         meta
+    }
+
+    /// The tokenizer that decodes the mapped feature metadata.  Sharing it
+    /// saves callers from parsing a multi-megabyte tokenizer.json again.
+    pub fn tokenizer(&self) -> Option<std::sync::Arc<tokenizers::Tokenizer>> {
+        self.down_meta_mmap.as_ref().map(|dm| dm.tokenizer.clone())
     }
 
     /// Number of features indexed at a layer.
@@ -121,85 +125,12 @@ impl VectorIndex {
         self.gate_vectors.get(layer).and_then(|v| v.as_ref())
     }
 
-    /// Extract a single gate vector for a feature. Works in both heap and mmap mode.
-    /// Returns the raw f32 vector (hidden_size elements).
-    pub fn gate_vector(&self, layer: usize, feature: usize) -> Option<Vec<f32>> {
-        // Heap path
-        if let Some(Some(matrix)) = self.gate_vectors.get(layer) {
-            if feature < matrix.shape()[0] {
-                return Some(matrix.row(feature).to_vec());
-            }
-            return None;
-        }
-        // Mmap path
-        if let Some(ref mmap) = self.gate_mmap_bytes {
-            if let Some(slice) = self.gate_mmap_slices.get(layer) {
-                if feature >= slice.num_features {
-                    return None;
-                }
-                let bpf = crate::config::dtype::bytes_per_float(self.gate_mmap_dtype);
-                let byte_offset = (slice.float_offset + feature * self.hidden_size) * bpf;
-                let byte_count = self.hidden_size * bpf;
-                if byte_offset + byte_count > mmap.len() {
-                    return None;
-                }
-                let raw = &mmap[byte_offset..byte_offset + byte_count];
-                return Some(crate::config::dtype::decode_floats(
-                    raw,
-                    self.gate_mmap_dtype,
-                ));
-            }
-        }
-        None
-    }
-
     /// Extract all gate vectors at a layer as flat f32 data.
     /// Returns (flat_data, num_features, hidden_size). Works in both heap and mmap mode.
     /// Use for bulk operations (SVD, PCA, numpy export).
     pub fn gate_vectors_flat(&self, layer: usize) -> Option<(Vec<f32>, usize, usize)> {
-        // Heap path
-        if let Some(Some(matrix)) = self.gate_vectors.get(layer) {
-            let (rows, cols) = (matrix.shape()[0], matrix.shape()[1]);
-            if let Some(data) = matrix.as_slice() {
-                return Some((data.to_vec(), rows, cols));
-            }
-            // Non-contiguous — copy row by row
-            let mut data = Vec::with_capacity(rows * cols);
-            for r in 0..rows {
-                data.extend(matrix.row(r).iter());
-            }
-            return Some((data, rows, cols));
-        }
-        // Mmap path
-        if let Some(ref mmap) = self.gate_mmap_bytes {
-            if let Some(slice) = self.gate_mmap_slices.get(layer) {
-                if slice.num_features == 0 {
-                    return None;
-                }
-                let bpf = crate::config::dtype::bytes_per_float(self.gate_mmap_dtype);
-                let byte_offset = slice.float_offset * bpf;
-                let byte_count = slice.num_features * self.hidden_size * bpf;
-                if byte_offset + byte_count > mmap.len() {
-                    return None;
-                }
-                let raw = &mmap[byte_offset..byte_offset + byte_count];
-                let data = crate::config::dtype::decode_floats(raw, self.gate_mmap_dtype);
-                return Some((data, slice.num_features, self.hidden_size));
-            }
-        }
-        None
-    }
-
-    /// Number of features at a layer (works in both heap and mmap mode).
-    pub fn num_features_at(&self, layer: usize) -> usize {
-        if self.gate_mmap_bytes.is_some() {
-            self.gate_mmap_slices
-                .get(layer)
-                .map(|s| s.num_features)
-                .unwrap_or(0)
-        } else {
-            self.num_features(layer)
-        }
+        let gate = self.resolve_gate(layer)?;
+        Some((gate.data, gate.num_features, self.hidden_size))
     }
 
     /// Release (ask the kernel to evict) resident pages for every mmap'd
@@ -239,12 +170,6 @@ impl VectorIndex {
         if let Some(ref m) = self.up_features_mmap {
             advise(m);
         }
-        if let Some(ref m) = self.lm_head_mmap {
-            advise(m);
-        }
-        if let Some(ref m) = self.lm_head_f16_mmap {
-            advise(m);
-        }
         if let Some(ref m) = self.interleaved_mmap {
             advise(m);
         }
@@ -257,9 +182,6 @@ impl VectorIndex {
         if let Some(ref m) = self.gate_q4_mmap {
             advise(m);
         }
-        if let Some(ref m) = self.lm_head_q4_mmap {
-            advise(m);
-        }
         if let Some(ref m) = self.attn_q4k_mmap {
             advise(m);
         }
@@ -268,41 +190,6 @@ impl VectorIndex {
         }
         if let Some(ref m) = self.attn_q8_mmap {
             advise(m);
-        }
-    }
-
-    /// Pre-decode f16 gate vectors to f32 for lock-free access.
-    /// For f32 vindexes this is a no-op — the mmap path is already zero-copy.
-    pub fn warmup(&self) {
-        if self.gate_mmap_dtype == crate::config::dtype::StorageDtype::F32 {
-            return;
-        }
-
-        let Some(ref mmap) = self.gate_mmap_bytes else {
-            return;
-        };
-        let mut warmed = self.warmed_gates.write().unwrap();
-        if warmed.len() < self.num_layers {
-            warmed.resize_with(self.num_layers, || None);
-        }
-        for layer in 0..self.num_layers {
-            if warmed[layer].is_some() {
-                continue;
-            }
-            if let Some(slice) = self.gate_mmap_slices.get(layer) {
-                if slice.num_features == 0 {
-                    continue;
-                }
-                let bpf = crate::config::dtype::bytes_per_float(self.gate_mmap_dtype);
-                let byte_offset = slice.float_offset * bpf;
-                let byte_count = slice.num_features * self.hidden_size * bpf;
-                let byte_end = byte_offset + byte_count;
-                if byte_end > mmap.len() {
-                    continue;
-                }
-                let raw = &mmap[byte_offset..byte_end];
-                warmed[layer] = Some(infer_models::quant::half::decode_f16(raw));
-            }
         }
     }
 }

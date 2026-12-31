@@ -47,8 +47,8 @@
 //! changed, or we were wrong.  Fix the DTO — do not silence the check.
 
 use infer_client::{
-    CapabilitiesResponse, DescribeResponse, EmbedResponse, InferResponse, RelationsResponse,
-    StatsResponse, TokenEncodeResponse, WarmupResponse,
+    CapabilitiesResponse, DescribeResponse, InferResponse, RelationsResponse, StatsResponse,
+    WarmupResponse,
 };
 use serde_json::{json, Map, Value};
 
@@ -434,67 +434,6 @@ fn capabilities_endpoint_is_available() {
         );
     }
     assert_parses::<CapabilitiesResponse>("CapabilitiesResponse");
-}
-
-/// `/v1/embed` + `/v1/token/encode` — what remote `embed()` is built on.
-///
-/// The method of each matters and neither is obvious: `token/encode` is a
-/// GET with a `text` query param (a POST body 405s), and `embed` is a
-/// POST taking `token_ids` — which is *why* `embed()` has to tokenize
-/// first rather than sending text.
-#[test]
-fn embed_pipeline_endpoints_match_implementation() {
-    let spec = spec();
-    let paths = spec
-        .get("paths")
-        .and_then(Value::as_object)
-        .expect("spec has paths");
-
-    let enc = paths
-        .get("/v1/token/encode")
-        .expect("remote embed() needs /v1/token/encode to tokenize");
-    assert!(
-        enc.get("get").is_some(),
-        "/v1/token/encode is a GET with ?text=; a POST body would 405"
-    );
-
-    let emb = paths
-        .get("/v1/embed")
-        .expect("remote embed() needs /v1/embed");
-    assert!(
-        emb.get("post").is_some(),
-        "/v1/embed is a POST taking {{token_ids}}"
-    );
-
-    let req = schema_of(&spec, "EmbedRequest");
-    let rprops: Vec<&str> = req
-        .get("properties")
-        .and_then(Value::as_object)
-        .map(|o| o.keys().map(String::as_str).collect())
-        .unwrap_or_default();
-    assert!(
-        rprops.contains(&"token_ids"),
-        "/v1/embed takes token ids, not text. Server properties: {rprops:?}"
-    );
-
-    assert_parses::<EmbedResponse>("EmbedResponse");
-    assert_parses::<TokenEncodeResponse>("TokenEncodeResponse");
-
-    // `residual` is row-major seq_len × hidden_size and embed() mean-pools
-    // the rows; a flat array here would be averaged along the wrong axis.
-    let resp = schema_of(&spec, "EmbedResponse");
-    assert_eq!(
-        resp.pointer("/properties/residual/type")
-            .and_then(Value::as_str),
-        Some("array"),
-        "EmbedResponse.residual must be an array of rows"
-    );
-    assert_eq!(
-        resp.pointer("/properties/residual/items/type")
-            .and_then(Value::as_str),
-        Some("array"),
-        "EmbedResponse.residual must be *nested* arrays (seq_len × hidden)"
-    );
 }
 
 /// `/v1/stats` must carry the `server` block that `cache_stats()` falls

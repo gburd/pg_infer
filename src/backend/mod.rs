@@ -29,8 +29,6 @@ pub mod grid;
 pub mod mmap;
 pub mod remote;
 
-use ndarray::Array1;
-
 use crate::error::PgInferError;
 
 /// One edge emitted by `describe()` — a target token the entity gates on,
@@ -226,12 +224,6 @@ pub trait Backend: Send + Sync {
     /// Used by `infer_diff()`.  Remote backends return `Unsupported`.
     fn feature_meta_at(&self, layer: usize, feature: usize) -> Option<FeatureMetaLite>;
 
-    // ── Low-level primitives (mmap only, used by internal helpers) ────
-    //
-    // These are exposed so the existing fn_similar precompute helper
-    // keeps working.  Remote backends panic if called; the caller is
-    // expected to gate on `is_local()`.
-
     /// Approximate RSS contribution of this backend (bytes).
     /// Used by the LRU cache for eviction decisions.
     /// Default: 0 (remote backends use negligible local memory).
@@ -241,14 +233,6 @@ pub trait Backend: Send + Sync {
 
     fn is_local(&self) -> bool {
         false
-    }
-
-    /// Return the (embedding vector, scale) for a text.  Only implemented
-    /// for the mmap backend; the remote path uses server-side walk().
-    fn embed(&self, _text: &str) -> Result<Array1<f32>, PgInferError> {
-        Err(PgInferError::RemoteUnsupported {
-            operation: "embed".into(),
-        })
     }
 
     /// Pre-warm the server: prefetch layer pages, load inference weights.
@@ -271,43 +255,6 @@ pub trait Backend: Send + Sync {
     fn cache_stats(&self) -> Result<Option<CacheStats>, PgInferError> {
         Ok(None)
     }
-
-    /// Rank candidates by similarity to query, returning top-K sorted
-    /// descending by score.  Remote backends can override to use a
-    /// server-side `/v1/rank` endpoint with activation cache.
-    ///
-    /// Default implementation: score all via `similar_to_many`, sort, truncate.
-    fn rank(
-        &self,
-        candidates: &[String],
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<RankedCandidate>, PgInferError> {
-        let scores = self.similar_to_many(candidates, query)?;
-        let mut ranked: Vec<RankedCandidate> = scores
-            .into_iter()
-            .enumerate()
-            .map(|(i, score)| RankedCandidate { index: i, score })
-            .collect();
-        ranked.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        if limit > 0 && ranked.len() > limit {
-            ranked.truncate(limit);
-        }
-        Ok(ranked)
-    }
-}
-
-/// Ranked candidate with position and similarity score.
-#[derive(Debug, Clone)]
-pub struct RankedCandidate {
-    /// Position in the input candidates array.
-    pub index: usize,
-    /// Similarity score (higher = more similar).
-    pub score: f64,
 }
 
 /// Server-side activation cache statistics.
@@ -618,49 +565,6 @@ mod contract_tests {
         let _ = backend.implies("a very long entity name", "short").unwrap();
     }
 
-    // ── Contract: rank() returns results sorted descending by score ──
-
-    #[test]
-    fn rank_returns_sorted_descending() {
-        let backend = MockBackend;
-        let candidates = vec![
-            "alpha".to_string(),
-            "beta".to_string(),
-            "gamma".to_string(),
-            "delta".to_string(),
-        ];
-        let ranked = backend.rank(&candidates, "query", 3).unwrap();
-
-        assert!(ranked.len() <= 3, "rank exceeded limit");
-        for window in ranked.windows(2) {
-            assert!(
-                window[0].score >= window[1].score,
-                "rank not sorted: {} before {}",
-                window[0].score,
-                window[1].score,
-            );
-        }
-
-        // All indices should be valid
-        for r in &ranked {
-            assert!(
-                r.index < candidates.len(),
-                "rank index out of bounds: {}",
-                r.index
-            );
-        }
-    }
-
-    // ── Contract: rank() limit=0 returns all candidates ──
-
-    #[test]
-    fn rank_limit_zero_returns_all() {
-        let backend = MockBackend;
-        let candidates = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let ranked = backend.rank(&candidates, "q", 0).unwrap();
-        assert_eq!(ranked.len(), candidates.len());
-    }
-
     // ── Contract: show_layers() returns num_layers entries ──
 
     #[test]
@@ -731,12 +635,5 @@ mod contract_tests {
         let backend = MockBackend;
         let scores = backend.similar_to_many(&[], "query").unwrap();
         assert!(scores.is_empty());
-    }
-
-    #[test]
-    fn rank_empty_candidates() {
-        let backend = MockBackend;
-        let ranked = backend.rank(&[], "query", 10).unwrap();
-        assert!(ranked.is_empty());
     }
 }

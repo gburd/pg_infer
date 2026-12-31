@@ -17,7 +17,7 @@ Support three parallel attention weight storage formats:
 ## Loading Priority
 
 ```
-predict_honest() in infer-inference:
+predict_honest() in larql-inference:
   1. Check for Q4_K attention → use q4k_qkv_proj shader (fastest)
   2. Fall back to Q8 → use q8_qkv_proj shader
   3. Fall back to f32 → use CPU BLAS

@@ -12,19 +12,20 @@
 //! thread).  When a server disappears from the grid, its `RemoteBackend` is
 //! dropped (which sends `Cmd::Shutdown` to clean up its runtime thread).
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use ndarray::Array1;
+use infer_client::{CancelToken, CancellableClient};
 
 use crate::error::PgInferError;
 
-use super::remote::RemoteBackend;
+use super::remote::{map_err, RemoteBackend, Tick};
 use super::{
     Backend, CacheStats, Edge, ExplainedHit, FeatureMetaLite, FeatureRow, FeatureSnapshot, Hit,
-    LayerInfo, Prediction, RankedCandidate, RelationRow,
+    LayerInfo, Prediction, RelationRow,
 };
 
 /// A grid-routed backend: multiple servers behind round-robin dispatch.
@@ -44,8 +45,6 @@ struct RouteTable {
     servers: Vec<ServerEntry>,
     /// Round-robin index.
     next: AtomicUsize,
-    /// Last successful refresh time.
-    last_refresh: Option<Instant>,
 }
 
 struct ServerEntry {
@@ -88,6 +87,16 @@ struct ModelEntry {
     url: String,
     #[serde(default, alias = "server_url")]
     server: String,
+    #[serde(default)]
+    aliases: Vec<String>,
+}
+
+/// Where to look for servers, and how to talk to them.
+struct Discovery {
+    model_id: String,
+    grid_url: String,
+    api_key: Option<String>,
+    timeout: Duration,
 }
 
 impl GridBackend {
@@ -99,50 +108,36 @@ impl GridBackend {
     pub fn connect(
         model_id: &str,
         grid_url: &str,
+        api_key: Option<String>,
         poll_interval: Duration,
         timeout: Duration,
     ) -> Result<Self, PgInferError> {
         let route_table = Arc::new(RwLock::new(RouteTable {
             servers: Vec::new(),
             next: AtomicUsize::new(0),
-            last_refresh: None,
         }));
+        let discovery = Discovery {
+            model_id: model_id.to_string(),
+            grid_url: grid_url.to_string(),
+            api_key,
+            timeout,
+        };
+        discovery.refresh(&route_table, crate::interrupt::pg_interrupt_tick)?;
+
         let stop = Arc::new(AtomicBool::new(false));
-
-        // Initial synchronous discovery.
-        discover_and_update(model_id, grid_url, timeout, &route_table)?;
-
-        // Verify we got at least one server.
-        {
-            let table = route_table
-                .read()
-                .map_err(|e| PgInferError::Internal(format!("route table lock: {e}")))?;
-            if table.servers.is_empty() {
-                return Err(PgInferError::Remote(format!(
-                    "no servers found for model '{}' in grid at {}",
-                    model_id, grid_url
-                )));
-            }
-        }
-
-        // Spawn background poller.
         let poller_table = Arc::clone(&route_table);
         let poller_stop = Arc::clone(&stop);
-        let poller_model_id = model_id.to_string();
-        let poller_grid_url = grid_url.to_string();
-        let poller_timeout = timeout;
-
         let poller = std::thread::Builder::new()
-            .name(format!("infer-grid-{}", model_id))
-            .spawn(move || {
-                poller_loop(
-                    &poller_model_id,
-                    &poller_grid_url,
-                    poller_timeout,
-                    poll_interval,
-                    &poller_table,
-                    &poller_stop,
-                );
+            .name(format!("infer-grid-{model_id}"))
+            .spawn(move || loop {
+                std::thread::sleep(poll_interval);
+                if poller_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                // After a failure the old table keeps serving until the next
+                // poll.  This thread must not touch PostgreSQL state, hence
+                // the empty tick.
+                let _ = discovery.refresh(&poller_table, || Ok(()));
             })
             .map_err(|e| PgInferError::Internal(format!("spawn grid poller: {e}")))?;
 
@@ -186,123 +181,80 @@ impl Drop for GridBackend {
 
 // ── Discovery logic ──────────────────────────────────────────────────────────
 
-fn discover_and_update(
-    model_id: &str,
-    grid_url: &str,
-    timeout: Duration,
-    route_table: &Arc<RwLock<RouteTable>>,
-) -> Result<(), PgInferError> {
-    let discovered = discover_servers(model_id, grid_url, timeout)?;
+impl Discovery {
+    /// Bring `table` in line with the servers the grid lists now.  Fails when
+    /// that leaves none to use.
+    fn refresh(&self, table: &RwLock<RouteTable>, tick: Tick) -> Result<(), PgInferError> {
+        let listed = self.listed_servers(tick)?;
+        let lock_error = |e: String| PgInferError::Internal(format!("route table lock: {e}"));
+        let known: BTreeSet<String> = table
+            .read()
+            .map_err(|e| lock_error(e.to_string()))?
+            .servers
+            .iter()
+            .map(|s| s.url.clone())
+            .collect();
 
-    let mut table = route_table
-        .write()
-        .map_err(|e| PgInferError::Internal(format!("route table write lock: {e}")))?;
-
-    // Diff: keep existing connections for URLs that are still present,
-    // add new ones, remove stale ones.
-    let existing_urls: std::collections::HashSet<String> =
-        table.servers.iter().map(|s| s.url.clone()).collect();
-    let new_urls: std::collections::HashSet<String> = discovered.iter().cloned().collect();
-
-    // Remove stale servers.
-    table.servers.retain(|s| new_urls.contains(&s.url));
-
-    // Add new servers.
-    for url in &discovered {
-        if !existing_urls.contains(url) {
-            match RemoteBackend::connect(url, timeout) {
-                Ok(backend) => {
-                    table.servers.push(ServerEntry {
-                        url: url.clone(),
-                        backend,
-                    });
-                }
-                Err(_) => {
-                    // Skip unreachable servers — they'll be retried next poll.
-                }
+        // Connect before taking the write lock.  Queries wait for that lock and
+        // cannot be cancelled while they do.
+        let mut added = Vec::new();
+        let mut failure = None;
+        for url in listed.difference(&known) {
+            let model = Some(self.model_id.as_str());
+            match RemoteBackend::connect(url, model, self.api_key.as_deref(), self.timeout, tick) {
+                Ok(backend) => added.push(ServerEntry {
+                    url: url.clone(),
+                    backend,
+                }),
+                Err(e) => failure = Some(e),
             }
         }
+
+        let mut table = table.write().map_err(|e| lock_error(e.to_string()))?;
+        table.servers.retain(|s| listed.contains(&s.url));
+        table.servers.extend(added);
+        if !table.servers.is_empty() {
+            return Ok(());
+        }
+        Err(failure.unwrap_or_else(|| {
+            PgInferError::Remote(format!(
+                "no servers found for model '{}' in grid at {}",
+                self.model_id, self.grid_url
+            ))
+        }))
     }
 
-    table.last_refresh = Some(Instant::now());
-    Ok(())
-}
-
-fn discover_servers(
-    model_id: &str,
-    grid_url: &str,
-    timeout: Duration,
-) -> Result<Vec<String>, PgInferError> {
-    // Use a temporary CancellableClient to probe the grid's /v1/models.
-    use infer_client::{CancelToken, CancellableClient};
-
-    let client = CancellableClient::connect(grid_url, timeout)
-        .map_err(|e| PgInferError::Remote(format!("grid connect {grid_url}: {e}")))?;
-
-    let cancel = CancelToken::new();
-    let resp: ModelsResponse = client
-        .get_json("/v1/models", &cancel)
-        .map_err(|e| PgInferError::Remote(format!("grid /v1/models: {e}")))?;
-
-    // Filter for entries that match our model_id, then resolve a URL.
-    //
-    // Discovery does not necessarily carry URLs: larql-router lists model
-    // ids only (it proxies rather than directing), so an entry that names
-    // our model with no URL means "this endpoint serves it" — fall back
-    // to the discovery URL itself.
-    let servers: Vec<String> = resp
-        .data
-        .into_iter()
-        .filter(|entry| {
-            entry.model == model_id
-                || entry.id == model_id
-                || entry.model.is_empty() && entry.id.is_empty()
-        })
-        .map(|entry| {
-            if !entry.url.is_empty() {
-                entry.url
-            } else if !entry.server.is_empty() {
-                entry.server
-            } else {
-                grid_url.to_string()
+    /// URLs the grid's `/v1/models` gives for this model.
+    fn listed_servers(&self, tick: Tick) -> Result<BTreeSet<String>, PgInferError> {
+        let failed = |e| match map_err(e) {
+            PgInferError::Remote(e) => {
+                PgInferError::Remote(format!("grid {}/v1/models: {e}", self.grid_url))
             }
-        })
-        .collect();
+            other => other,
+        };
+        let key = self.api_key.as_deref();
+        let resp: ModelsResponse =
+            CancellableClient::connect_with_key(&self.grid_url, key, self.timeout)
+                .and_then(|c| c.get_json_with_tick("/v1/models", &CancelToken::new(), tick))
+                .map_err(failed)?;
 
-    // If /v1/models returned nothing but the grid_url itself serves the
-    // model (single-server case), use it directly.
-    if servers.is_empty() {
-        // Try /v1/health or /v1/stats on the grid_url itself.
-        let cancel2 = CancelToken::new();
-        if let Ok(stats) = client.get_json::<infer_client::StatsResponse>("/v1/stats", &cancel2) {
-            if stats.model == model_id || model_id.is_empty() {
-                return Ok(vec![grid_url.to_string()]);
-            }
-        }
-    }
-
-    Ok(servers)
-}
-
-fn poller_loop(
-    model_id: &str,
-    grid_url: &str,
-    timeout: Duration,
-    poll_interval: Duration,
-    route_table: &Arc<RwLock<RouteTable>>,
-    stop: &AtomicBool,
-) {
-    loop {
-        std::thread::sleep(poll_interval);
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
-        // Best-effort refresh — errors are silently ignored (stale table
-        // continues serving until next successful poll).
-        let _ = discover_and_update(model_id, grid_url, timeout, route_table);
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
+        Ok(resp
+            .data
+            .into_iter()
+            .filter(|entry| {
+                entry.model == self.model_id
+                    || entry.id == self.model_id
+                    || entry.aliases.contains(&self.model_id)
+                    || entry.model.is_empty() && entry.id.is_empty()
+            })
+            .map(|entry| {
+                // An entry without a URL means this endpoint serves the model.
+                [entry.url, entry.server]
+                    .into_iter()
+                    .find(|url| !url.is_empty())
+                    .unwrap_or_else(|| self.grid_url.clone())
+            })
+            .collect())
     }
 }
 
@@ -346,7 +298,7 @@ impl Backend for GridBackend {
     /// The whole batch goes to one server rather than being split across
     /// the route table: every server hosts the same model here, so
     /// splitting buys nothing and would multiply connections.
-    /// ponytail: revisit if a batch ever exceeds one server's useful
+    /// shortcut: one server per batch; revisit if a batch ever exceeds one server's useful
     /// concurrency, at which point chunking across servers is the fix.
     fn describe_many(
         &self,
@@ -420,21 +372,6 @@ impl Backend for GridBackend {
 
     fn feature_meta_at(&self, _layer: usize, _feature: usize) -> Option<FeatureMetaLite> {
         None
-    }
-
-    fn embed(&self, _text: &str) -> Result<Array1<f32>, PgInferError> {
-        Err(PgInferError::RemoteUnsupported {
-            operation: "embed (grid backend)".into(),
-        })
-    }
-
-    fn rank(
-        &self,
-        candidates: &[String],
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<RankedCandidate>, PgInferError> {
-        self.with_server(|s| s.rank(candidates, query, limit))
     }
 
     fn warmup(

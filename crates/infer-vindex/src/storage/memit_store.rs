@@ -9,7 +9,7 @@
 //!
 //! For production weight edits with covariance whitening + per-fact
 //! optimised target deltas (the validated v11 200/200 pipeline), see
-//! `infer-inference/src/forward/memit.rs`.
+//! `larql-inference/src/forward/memit.rs`.
 
 use ndarray::{Array1, Array2};
 
@@ -140,7 +140,7 @@ pub struct MemitSolveResult {
 ///
 /// **Vanilla** = no covariance whitening. Cross-template bleed grows
 /// with N when keys share a dominant direction. For production weight
-/// edits with C⁻¹ whitening, use `infer-inference::forward::memit`.
+/// edits with C⁻¹ whitening, use `larql-inference::forward::memit`.
 pub fn memit_solve(
     keys: &Array2<f32>,
     targets: &Array2<f32>,

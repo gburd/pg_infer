@@ -1,40 +1,35 @@
-# Deployment Overview
+# Deployment overview
 
-This chapter covers production deployment of pg_infer across all three
-topologies: local, remote, and grid.
+| | Runs the scan | Use it for |
+|---|---|---|
+| [Local](local.md) | each PostgreSQL session | one host, few sessions |
+| [Remote](remote.md) | one larql-server | many sessions, `infer()` |
+| [Grid](grid.md) | several larql-servers | more throughput than one server gives |
 
-## Prerequisites
-
-| Component | Source | Notes |
-|-----------|--------|-------|
-| PostgreSQL 18+ | postgresql.org | pg_infer uses pgrx 0.17 which targets PG18 |
-| pg_infer extension | This repository | `cargo pgrx install --release` |
-| larql-server | Upstream larql repository | Required for remote/grid topologies |
-| Vindex directory | Pre-built from a model checkpoint | `.vindex` directory on disk |
-
-**Important**: `larql-server` is an external binary built from the upstream
-larql project, not from this repository. Build it separately:
+larql-server is a separate program:
 
 ```sh
 git clone https://github.com/chrishayuk/larql && cd larql
 cargo build --release -p larql-server
-cp target/release/larql-server /usr/local/bin/
 ```
 
-## Choosing a Topology
+## Permissions
 
-| Topology | Best For | Concurrent Users | Memory Model |
-|----------|----------|------------------|--------------|
-| [Local (mmap)](local.md) | Single-user exploration, dev, small models | 1-3 | Per-backend gate cache |
-| [Remote (larql-server)](remote.md) | Production, multi-user, models > 1B params | Unlimited | Shared activation cache |
-| [Grid (larql-router)](grid.md) | Models too large for one host, HA | Unlimited | Distributed shards |
+`infer_create_model()`, `infer_create_model_remote()`,
+`infer_create_models_remote()`, `infer_create_model_grid()`, and
+`infer_drop_model()` belong to the extension owner.  They make the server read
+files, download, or connect to a URL, so grant them with care.
 
-## Security Considerations
+They also write `infer.models` as the calling role, which therefore needs
+`INSERT` and `UPDATE` on it.  A role with either privilege can go around the
+checks: it can point a model at any directory, and it can send the key in
+`infer.server_api_key_file` to a server of its own.  Treat both as trusted.
 
-- larql-server has no built-in authentication. Use network-level controls
-  (firewall rules, VPC, Unix socket permissions) to restrict access.
-- UDS is preferred for same-host deployments: no TCP exposure, lower latency.
-- Vindex files are read-only; larql-server never writes to them.
-- The `infer.auto_download` GUC (default true) allows downloading from
-  HuggingFace. Set to `false` in production environments where models should
-  be pre-staged.
+Query functions are open, but they look the model up as the calling role:
+
+```sql
+GRANT USAGE ON SCHEMA infer TO app;
+GRANT SELECT ON infer.models TO app;
+```
+
+Set `infer.auto_download = off` where models should only come from disk.

@@ -35,7 +35,7 @@ fn infer_diff(
     >,
     Box<dyn std::error::Error>,
 > {
-    let limit = top.unwrap_or(20) as usize;
+    let limit = crate::helpers::row_limit(top, 20)?;
 
     let a_data = registry::with_backend(model_a, |backend| backend.snapshot_features(layer))?;
 

@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use ndarray::Array2;
+use ndarray::Array1;
 
+use crate::config::dtype::StorageDtype;
 use crate::config::VindexConfig;
 use crate::error::VindexError;
 use crate::index::{IndexLoadCallbacks, VectorIndex};
@@ -13,8 +14,8 @@ use crate::index::{IndexLoadCallbacks, VectorIndex};
 impl VectorIndex {
     /// Load a VectorIndex from a .vindex directory.
     ///
-    /// Reads gate_vectors.bin (mmap'd), down_meta.jsonl, and index.json.
-    /// The embeddings and tokenizer are loaded separately via `load_vindex_embeddings`.
+    /// Reads gate_vectors.bin (mmap'd), down_meta.bin, and index.json.
+    /// The embeddings and tokenizer are loaded separately (see `EmbeddingTable`).
     pub fn load_vindex(
         dir: &Path,
         callbacks: &mut dyn IndexLoadCallbacks,
@@ -61,11 +62,9 @@ impl VectorIndex {
             callbacks.on_file_start("gate_vectors", &gate_path.display().to_string());
             let start = std::time::Instant::now();
             let gate_file = std::fs::File::open(&gate_path)?;
-            // Demand-paged: gate_vectors are large and only a fraction of
-            // pages are touched per token (HNSW path) or scanned sequentially
-            // once per query (linear path). MADV_WILLNEED would prefault the
-            // entire file into RAM at load time, inflating RSS by ~13 GB on
-            // 31B before any inference runs.
+            config.validate_gate_file(gate_file.metadata()?.len())?;
+            // Demand-paged: MADV_WILLNEED would prefault the entire file into
+            // RAM at load time, ~13 GB on 31B before any query runs.
             let gate_mmap = unsafe { crate::mmap_util::mmap_demand_paged(&gate_file)? };
 
             let mut gate_slices: Vec<crate::index::core::GateLayerSlice> = vec![
@@ -143,32 +142,24 @@ impl VectorIndex {
             (empty, gate_slices, crate::config::dtype::StorageDtype::F16)
         };
 
-        // Load down metadata — mmap binary (zero heap), fall back to JSONL (legacy)
+        // Load down metadata — mmap binary (zero heap).
         let start = std::time::Instant::now();
 
+        // Errors propagate: without this metadata every query comes back empty,
+        // which looks like a model that knows nothing.
         let down_meta_mmap = if crate::format::down_meta::has_binary(dir) {
-            match load_vindex_tokenizer(dir) {
-                Ok(tokenizer) => {
-                    callbacks.on_file_start(
-                        "down_meta",
-                        &dir.join("down_meta.bin").display().to_string(),
-                    );
-                    let tok = std::sync::Arc::new(tokenizer);
-                    match crate::format::down_meta::mmap_binary(dir, tok) {
-                        Ok(dm) => {
-                            let count = dm.total_features();
-                            callbacks.on_file_done(
-                                "down_meta",
-                                count,
-                                start.elapsed().as_secs_f64() * 1000.0,
-                            );
-                            Some(dm)
-                        }
-                        Err(_) => None,
-                    }
-                }
-                Err(_) => None,
-            }
+            callbacks.on_file_start(
+                "down_meta",
+                &dir.join("down_meta.bin").display().to_string(),
+            );
+            let tok = std::sync::Arc::new(load_vindex_tokenizer(dir)?);
+            let dm = crate::format::down_meta::mmap_binary(dir, tok)?;
+            callbacks.on_file_done(
+                "down_meta",
+                dm.total_features(),
+                start.elapsed().as_secs_f64() * 1000.0,
+            );
+            Some(dm)
         } else {
             None
         };
@@ -195,34 +186,6 @@ impl VectorIndex {
         let _ = index.load_interleaved(dir);
         let _ = index.load_up_features(dir);
         let _ = index.load_down_features(dir);
-        // Opportunistically adopt the f16 `embeddings.bin` as an f16 view
-        // of the LM head — but ONLY when the vindex has no separate lm_head
-        // file. `embeddings.bin` IS the lm_head for tied-embedding models
-        // (Gemma 2/3/4, Llama with `tie_word_embeddings=true`). For untied
-        // models the two matrices differ, so adopting embed here would
-        // make `lm_head_knn_backend` return wrong logits.
-        //
-        // Gate: file is f16-sized AND neither `lm_head.bin` nor
-        // `lm_head_q4.bin` is present in the vindex directory. The
-        // untied models that ship those files are always extracted with
-        // one of them, so presence is a reliable untied-signal.
-        let has_separate_lm_head =
-            dir.join("lm_head.bin").exists() || dir.join("lm_head_q4.bin").exists();
-        if !has_separate_lm_head {
-            if let Ok(f) = std::fs::File::open(dir.join("embeddings.bin")) {
-                if let Ok(mmap) = unsafe { memmap2::Mmap::map(&f) } {
-                    let expected_f16 = config.vocab_size * config.hidden_size * 2;
-                    if mmap.len() >= expected_f16 && mmap.len() < expected_f16 * 2 {
-                        if index.vocab_size == 0 {
-                            index.vocab_size = config.vocab_size;
-                        }
-                        index.set_lm_head_f16_mmap(std::sync::Arc::new(mmap));
-                        index.synthesize_lm_head_q4();
-                    }
-                }
-            }
-        }
-
         // Load relation cluster labels (optional — silently skipped if files missing).
         let _ = index.load_relation_labels(dir);
 
@@ -313,7 +276,15 @@ fn synthesize_gate_from_q4k(
                 info.layer
             )));
         }
-        let q_bytes = &iq4_mmap[offset..offset + length];
+        let q_bytes = offset
+            .checked_add(length)
+            .and_then(|end| iq4_mmap.get(offset..end))
+            .ok_or_else(|| {
+                VindexError::Parse(format!(
+                    "interleaved_q4k.bin is too short for layer {}",
+                    info.layer
+                ))
+            })?;
         let n = info.num_features * hidden_size;
         let padded = n.div_ceil(256) * 256;
         let gate_f32 = infer_models::quant::ggml::dequantize_q4_k(q_bytes, padded)
@@ -332,38 +303,79 @@ fn synthesize_gate_from_q4k(
     Ok((mmap, gate_slices))
 }
 
-/// Load embeddings from a .vindex directory.
-pub fn load_vindex_embeddings(dir: &Path) -> Result<(Array2<f32>, f32), VindexError> {
-    let config_text = std::fs::read_to_string(dir.join("index.json"))?;
-    let config: VindexConfig =
-        serde_json::from_str(&config_text).map_err(|e| VindexError::Parse(e.to_string()))?;
-    config.validate_supported()?;
+/// The token embedding matrix, read from the mapped file one row at a time.
+///
+/// A query needs a handful of rows; decoding the whole matrix up front cost
+/// each process an f32 copy of it, over a gigabyte for a 3B model.
+pub struct EmbeddingTable {
+    mmap: memmap2::Mmap,
+    dtype: StorageDtype,
+    vocab_size: usize,
+    hidden_size: usize,
+    scale: f32,
+}
 
-    let embed_file = std::fs::File::open(dir.join("embeddings.bin"))?;
-    let embed_mmap = unsafe { memmap2::Mmap::map(&embed_file)? };
-    // Detect actual dtype from file size (may differ from index.json global dtype
-    // if gate vectors were converted to f32 but embeddings remain f16).
-    let expected_f32 = config.vocab_size * config.hidden_size * 4;
-    let actual_dtype = if embed_mmap.len() == expected_f32 {
-        crate::config::dtype::StorageDtype::F32
-    } else {
-        crate::config::dtype::StorageDtype::F16
-    };
-    let embed_floats = crate::config::dtype::decode_floats(&embed_mmap, actual_dtype);
+impl EmbeddingTable {
+    /// Map `embeddings.bin`.  Its dtype comes from its size, because it can
+    /// differ from the one index.json declares for the gate vectors.
+    pub fn open(dir: &Path, config: &VindexConfig) -> Result<Self, VindexError> {
+        let mmap =
+            unsafe { memmap2::Mmap::map(&std::fs::File::open(dir.join("embeddings.bin"))?)? };
+        let elements = config.vocab_size as u64 * config.hidden_size as u64;
+        let dtype = match mmap.len() as u64 {
+            len if len == elements * 4 => StorageDtype::F32,
+            len if len == elements * 2 => StorageDtype::F16,
+            len => {
+                return Err(VindexError::Parse(format!(
+                    "embeddings.bin is {len} bytes, but {} x {} needs {} (f16) or {} (f32)",
+                    config.vocab_size,
+                    config.hidden_size,
+                    elements * 2,
+                    elements * 4
+                )))
+            }
+        };
+        Ok(Self {
+            mmap,
+            dtype,
+            vocab_size: config.vocab_size,
+            hidden_size: config.hidden_size,
+            scale: config.embed_scale,
+        })
+    }
 
-    let embed = Array2::from_shape_vec((config.vocab_size, config.hidden_size), embed_floats)
-        .map_err(|e| VindexError::Parse(e.to_string()))?;
+    /// The scaled embedding of `token`, or `None` for an id outside the
+    /// vocabulary.
+    pub fn row(&self, token: u32) -> Option<Array1<f32>> {
+        let token = token as usize;
+        if token >= self.vocab_size {
+            return None;
+        }
+        let bytes = self.hidden_size * crate::config::dtype::bytes_per_float(self.dtype);
+        let raw = self.mmap.get(token * bytes..(token + 1) * bytes)?;
+        let row = crate::config::dtype::decode_floats(raw, self.dtype);
+        Some(Array1::from_vec(row) * self.scale)
+    }
 
-    Ok((embed, config.embed_scale))
+    pub fn mapped_bytes(&self) -> usize {
+        self.mmap.len()
+    }
 }
 
 /// Load tokenizer from a .vindex directory.
 pub fn load_vindex_tokenizer(dir: &Path) -> Result<tokenizers::Tokenizer, VindexError> {
     let path = dir.join("tokenizer.json");
-    tokenizers::Tokenizer::from_file(&path).map_err(|e| VindexError::Parse(e.to_string()))
+    let mut tokenizer =
+        tokenizers::Tokenizer::from_file(&path).map_err(|e| VindexError::Parse(e.to_string()))?;
+    // Both settings are for batched training input.  Padding here would average
+    // pad tokens into every query, up to whatever length the file asks for.
+    tokenizer.with_padding(None);
+    tokenizer
+        .with_truncation(None)
+        .map_err(|e| VindexError::Parse(e.to_string()))?;
+    Ok(tokenizer)
 }
 
-/// Load the vindex config.
 /// Load and validate a vindex's `index.json`.
 ///
 /// Validates rather than just parsing: callers use the returned config to

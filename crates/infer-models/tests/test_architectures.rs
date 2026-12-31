@@ -1000,24 +1000,3 @@ fn q4_0_round_trip() {
         "Q4 round-trip max error {max_err} exceeds 2.0"
     );
 }
-
-#[test]
-fn q8_0_round_trip() {
-    use infer_models::quant::ggml;
-
-    let data: Vec<f32> = (0..32).map(|i| (i as f32 - 16.0) * 0.1).collect();
-    let q8 = ggml::quantize_q8_0(&data);
-    let decoded = ggml::dequantize(&q8, ggml::TYPE_Q8_0, 32).unwrap();
-
-    assert_eq!(decoded.len(), 32);
-    let max_err: f32 = data
-        .iter()
-        .zip(decoded.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    // Q8 should be much more accurate than Q4
-    assert!(
-        max_err < 0.02,
-        "Q8 round-trip max error {max_err} exceeds 0.02"
-    );
-}

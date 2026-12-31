@@ -1,24 +1,13 @@
-//! Gate KNN search — brute-force, batched, and HNSW.
+//! Gate KNN search — brute-force and batched.
 //!
-//! All gate KNN methods for VectorIndex: single-query, batched, expert-scoped,
-//! score computation, HNSW integration, and top-K selection.
+//! All gate KNN methods for VectorIndex: single-query, batched,
+//! score computation, and top-K selection.
 
 use infer_compute::ComputeBackend;
 use ndarray::{Array1, Array2, ArrayView2};
 
 use super::core::VectorIndex;
 use super::types::*;
-
-/// Matrix-vector multiply: view[N, hidden] × vec[hidden] → scores[N].
-/// All compute goes through infer-compute.
-fn gemv(view: &ArrayView2<f32>, vec: &Array1<f32>) -> Array1<f32> {
-    let hidden = vec.len();
-    let x = vec.view().into_shape_with_order((1, hidden)).unwrap();
-    let cpu = infer_compute::CpuBackend;
-    // x[1, hidden] @ view[N, hidden]^T → [1, N]
-    let result = cpu.matmul_transb(x, *view);
-    Array1::from_vec(result.into_raw_vec_and_offset().0)
-}
 
 /// Gate scores batch: gate[N, hidden] × x[seq, hidden]^T → [N, seq].
 /// Equivalent to original gate.dot(&x.t()).
@@ -58,9 +47,9 @@ fn gate_gemv_gpu(
 }
 
 /// Resolved gate matrix data — owned f32 with feature count.
-struct GateData {
-    data: Vec<f32>,
-    num_features: usize,
+pub(crate) struct GateData {
+    pub(crate) data: Vec<f32>,
+    pub(crate) num_features: usize,
 }
 
 impl GateData {
@@ -71,472 +60,121 @@ impl GateData {
 
 /// Gate KNN methods for VectorIndex.
 impl VectorIndex {
-    /// Cap the number of decoded f16 gate layers held in
-    /// `f16_decode_cache`. Call with 0 for unlimited (default); non-zero
-    /// enables LRU eviction on the next insert that would exceed the cap.
-    ///
-    /// Typical use: `infer serve --max-gate-cache-layers N` to bound a
-    /// long-running server's RSS. A 31B f16 gate table decodes to ~433 MB
-    /// per layer, so `--max-gate-cache-layers 4` caps decoded gates at
-    /// ~1.7 GB (at the cost of repeated decode on evicted layers).
-    pub fn set_gate_cache_max_layers(&self, max_layers: usize) {
-        self.gate_cache_max_layers
-            .store(max_layers, std::sync::atomic::Ordering::Relaxed);
-        // Shrink eagerly if the new cap is below the current cache size.
-        if max_layers > 0 {
-            let mut cache = self.f16_decode_cache.lock().unwrap();
-            let mut lru = self.gate_cache_lru.lock().unwrap();
-            while lru.len() > max_layers {
-                if let Some(evict) = lru.pop_back() {
-                    if evict < cache.len() {
-                        cache[evict] = None;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Record a cache hit/miss on `layer`, evicting LRU entries if the
-    /// cap is reached. Must be called with `cache` already locked by the
-    /// caller; `just_inserted` is true when the caller *just* decoded and
-    /// wrote `cache[layer]`.
-    fn touch_gate_cache_lru(
-        &self,
-        layer: usize,
-        just_inserted: bool,
-        cache: &mut [Option<Vec<f32>>],
-    ) {
-        let max = self
-            .gate_cache_max_layers
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if max == 0 {
-            return;
-        }
-        let mut lru = self.gate_cache_lru.lock().unwrap();
-        // Move `layer` to the front (newest). If it's not in the queue
-        // yet, push it; otherwise rotate.
-        if let Some(pos) = lru.iter().position(|&l| l == layer) {
-            lru.remove(pos);
-        }
-        lru.push_front(layer);
-        if just_inserted {
-            while lru.len() > max {
-                if let Some(evict) = lru.pop_back() {
-                    if evict < cache.len() && evict != layer {
-                        cache[evict] = None;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Resolve the gate matrix for a layer as contiguous f32.
-    /// Handles all storage paths: warmed → heap → mmap f32 → mmap f16.
-    /// Returns owned data (zero-copy from mmap via to_vec on the hot path).
-    fn resolve_gate(&self, layer: usize) -> Option<GateData> {
-        // 1. Warmed cache
-        {
-            let warmed = self.warmed_gates.read().unwrap();
-            if let Some(Some(ref data)) = warmed.get(layer) {
-                let nf = self
-                    .gate_mmap_slices
-                    .get(layer)
-                    .map(|s| s.num_features)
-                    .unwrap_or(0);
-                if nf > 0 {
-                    return Some(GateData {
-                        data: data.clone(),
-                        num_features: nf,
-                    });
-                }
-            }
-        }
-
-        // 2. Heap
+    /// The layer's gate matrix as owned, contiguous f32.  Copies; the scan in
+    /// `gate_scores()` does not, so prefer that for a single query.
+    pub(crate) fn resolve_gate(&self, layer: usize) -> Option<GateData> {
         if let Some(Some(ref matrix)) = self.gate_vectors.get(layer) {
             return Some(GateData {
-                data: matrix.as_slice().unwrap().to_vec(),
+                data: matrix.as_slice()?.to_vec(),
                 num_features: matrix.shape()[0],
             });
         }
-
-        // 3. Mmap
-        if let Some(ref mmap) = self.gate_mmap_bytes {
-            if let Some(slice) = self.gate_mmap_slices.get(layer) {
-                if slice.num_features == 0 {
-                    return None;
-                }
-
-                let data = match self.gate_mmap_dtype {
-                    crate::config::dtype::StorageDtype::F32 => {
-                        let bpf = 4;
-                        let byte_offset = slice.float_offset * bpf;
-                        let byte_end = byte_offset + slice.num_features * self.hidden_size * bpf;
-                        if byte_end > mmap.len() {
-                            return None;
-                        }
-                        let float_count = slice.num_features * self.hidden_size;
-                        unsafe {
-                            let ptr = mmap[byte_offset..byte_end].as_ptr() as *const f32;
-                            std::slice::from_raw_parts(ptr, float_count).to_vec()
-                        }
-                    }
-                    crate::config::dtype::StorageDtype::F16 => {
-                        let bpf = 2;
-                        let byte_offset = slice.float_offset * bpf;
-                        let byte_end = byte_offset + slice.num_features * self.hidden_size * bpf;
-                        if byte_end > mmap.len() {
-                            return None;
-                        }
-                        let mut cache = self.f16_decode_cache.lock().unwrap();
-                        if cache.len() <= layer {
-                            cache.resize(layer + 1, None);
-                        }
-                        let miss = cache[layer].is_none();
-                        if miss {
-                            let raw = &mmap[byte_offset..byte_end];
-                            cache[layer] = Some(infer_models::quant::half::decode_f16(raw));
-                        }
-                        self.touch_gate_cache_lru(layer, miss, &mut cache);
-                        cache[layer].as_ref().unwrap().clone()
-                    }
-                    crate::config::dtype::StorageDtype::Ternary => {
-                        // Ternary uses raw byte offsets (not float_offset * bpf).
-                        let bytes_per_feature = self.hidden_size / 4;
-                        let byte_offset = slice.float_offset;
-                        let byte_end = byte_offset + slice.num_features * bytes_per_feature;
-                        if byte_end > mmap.len() {
-                            return None;
-                        }
-                        let packed = &mmap[byte_offset..byte_end];
-                        // Decode ternary to f32 for callers that need a dense matrix
-                        let count = slice.num_features * self.hidden_size;
-                        crate::config::dtype::decode_ternary(packed, count)
-                            .into_iter()
-                            .map(|v| v as f32)
-                            .collect()
-                    }
-                };
-                return Some(GateData {
-                    data,
-                    num_features: slice.num_features,
-                });
-            }
-        }
-
-        None
+        let (raw, num_features) = self.gate_layer_bytes(layer)?;
+        let data = crate::config::dtype::decode_floats(raw, self.gate_mmap_dtype);
+        Some(GateData { data, num_features })
     }
 
-    /// Gate KNN: find the top-K features at a layer whose gate vectors have
-    /// the highest dot product with the input residual. Uses BLAS matmul.
+    /// The mmap'd bytes of one layer's gate matrix, and its row count.
+    /// `None` when the layer is absent, empty, or runs past the file.
+    fn gate_layer_bytes(&self, layer: usize) -> Option<(&[u8], usize)> {
+        use crate::config::dtype::{bytes_per_float, StorageDtype};
+        let mmap = self.gate_mmap_bytes.as_ref()?;
+        let slice = self.gate_mmap_slices.get(layer)?;
+        if slice.num_features == 0 {
+            return None;
+        }
+        // Ternary slices store a byte offset and pack four weights per byte.
+        let (start, row_bytes) = match self.gate_mmap_dtype {
+            StorageDtype::Ternary => (slice.float_offset, self.hidden_size / 4),
+            dtype => {
+                let bpf = bytes_per_float(dtype);
+                (slice.float_offset * bpf, self.hidden_size * bpf)
+            }
+        };
+        let raw = mmap.get(start..start + slice.num_features * row_bytes)?;
+        Some((raw, slice.num_features))
+    }
+
+    /// Dot product of every gate row at `layer` with `residual`.
     ///
-    /// In mmap mode, slices directly from the mmap'd file — zero heap allocation.
-    /// Returns (feature_index, dot_product) sorted by absolute magnitude descending.
+    /// Reads the mmap in place and allocates only the scores.  f16 rows are
+    /// widened one at a time into a buffer that stays in L1, so memory
+    /// bandwidth is spent on the f16 bytes rather than on an f32 copy of the
+    /// layer, and nothing needs caching between queries.
+    fn gate_scores(&self, layer: usize, residual: &Array1<f32>) -> Option<Array1<f32>> {
+        use crate::config::dtype::StorageDtype;
+        if let Some(Some(ref matrix)) = self.gate_vectors.get(layer) {
+            return Some(matrix.dot(residual));
+        }
+        let (raw, num_features) = self.gate_layer_bytes(layer)?;
+        match self.gate_mmap_dtype {
+            StorageDtype::F32 => {
+                // SAFETY: any bit pattern is a valid f32; the emptiness checks
+                // reject a slice that is not 4-byte aligned.
+                let (head, floats, tail) = unsafe { raw.align_to::<f32>() };
+                if !head.is_empty() || !tail.is_empty() {
+                    return None;
+                }
+                let gate = ArrayView2::from_shape((num_features, self.hidden_size), floats).ok()?;
+                Some(gate.dot(residual))
+            }
+            StorageDtype::F16 => {
+                let mut row = Array1::<f32>::zeros(self.hidden_size);
+                let mut scores = Vec::with_capacity(num_features);
+                for bytes in raw.chunks_exact(self.hidden_size * 2) {
+                    infer_models::quant::half::decode_f16_into(bytes, row.as_slice_mut()?);
+                    scores.push(row.dot(residual));
+                }
+                Some(Array1::from_vec(scores))
+            }
+            StorageDtype::Ternary => infer_compute::CpuBackend
+                .ternary_matvec(raw, residual.as_slice()?, num_features, self.hidden_size)
+                .map(Array1::from_vec),
+        }
+    }
+
+    /// Gate KNN: the top-K features at a layer by magnitude of the dot product
+    /// with `residual`.
+    ///
+    /// Returns (feature_index, dot_product) sorted by absolute magnitude
+    /// descending, so a strong negative score ranks with a strong positive one.
     pub fn gate_knn(
         &self,
         layer: usize,
         residual: &Array1<f32>,
         top_k: usize,
     ) -> Vec<(usize, f32)> {
-        // HNSW path
-        if self.hnsw_enabled.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some(results) = self.gate_knn_hnsw(layer, residual, top_k) {
-                return results;
-            }
-        }
-
-        // Ternary mmap path (BitNet b1.58: no decode, no BLAS — pure add/sub)
-        if self.gate_mmap_dtype == crate::config::dtype::StorageDtype::Ternary {
-            if let Some(results) = self.gate_knn_ternary(layer, residual, top_k) {
-                return results;
-            }
-        }
-
-        // Fast path: f32 mmap zero-copy (no allocation, no clone)
-        if let Some(scores) = self.gate_knn_mmap_fast(layer, residual) {
-            return Self::top_k_from_scores(&scores, top_k);
-        }
-
-        // Fallback: resolve_gate (copies data for heap/f16 paths)
-        let gate = match self.resolve_gate(layer) {
-            Some(g) => g,
-            None => return vec![],
-        };
-        let view = gate.view(self.hidden_size);
-        let scores = gemv(&view, residual);
-        Self::top_k_from_scores(&scores, top_k)
+        self.gate_scores(layer, residual)
+            .map(|scores| Self::top_k_from_scores(&scores, top_k))
+            .unwrap_or_default()
     }
 
-    /// Gate KNN for ternary mmap — pure add/subtract scoring, no FP multiply.
-    /// Returns None if no ternary gate mmap is available for this layer.
-    fn gate_knn_ternary(
-        &self,
-        layer: usize,
-        residual: &Array1<f32>,
-        top_k: usize,
-    ) -> Option<Vec<(usize, f32)>> {
-        let mmap = self.gate_mmap_bytes.as_ref()?;
-        let slice = self.gate_mmap_slices.get(layer)?;
-        if slice.num_features == 0 {
-            return Some(vec![]);
-        }
-
-        let bytes_per_feature = self.hidden_size / 4;
-        // For Ternary dtype, float_offset stores the raw byte offset directly
-        let byte_offset = slice.float_offset;
-        let byte_end = byte_offset + slice.num_features * bytes_per_feature;
-        if byte_end > mmap.len() {
-            return None;
-        }
-        let packed = &mmap[byte_offset..byte_end];
-
-        let x = residual.as_slice()?;
-        let cpu = infer_compute::CpuBackend;
-        let scores_vec = cpu.ternary_matvec(packed, x, slice.num_features, self.hidden_size)?;
-        let scores = Array1::from_vec(scores_vec);
-        Some(Self::top_k_from_scores(&scores, top_k))
-    }
-
-    /// Zero-copy gate KNN for f32 mmap — no allocation, no clone.
-    /// Returns None if not on the f32 mmap path (falls back to resolve_gate).
-    fn gate_knn_mmap_fast(&self, layer: usize, residual: &Array1<f32>) -> Option<Array1<f32>> {
-        // Warmed cache (RwLock read — lock-free when no writers)
-        {
-            let warmed = self.warmed_gates.read().unwrap();
-            if let Some(Some(ref data)) = warmed.get(layer) {
-                let nf = self
-                    .gate_mmap_slices
-                    .get(layer)
-                    .map(|s| s.num_features)
-                    .unwrap_or(0);
-                if nf > 0 {
-                    let view =
-                        ArrayView2::from_shape((nf, self.hidden_size), data.as_slice()).unwrap();
-                    return Some(gemv(&view, residual));
-                }
-            }
-        }
-
-        // f32 mmap zero-copy
-        if self.gate_mmap_dtype == crate::config::dtype::StorageDtype::F32 {
-            if let Some(ref mmap) = self.gate_mmap_bytes {
-                if let Some(slice) = self.gate_mmap_slices.get(layer) {
-                    if slice.num_features == 0 {
-                        return None;
-                    }
-                    let bpf = 4;
-                    let byte_offset = slice.float_offset * bpf;
-                    let byte_end = byte_offset + slice.num_features * self.hidden_size * bpf;
-                    if byte_end > mmap.len() {
-                        return None;
-                    }
-                    let data = unsafe {
-                        let ptr = mmap[byte_offset..byte_end].as_ptr() as *const f32;
-                        std::slice::from_raw_parts(ptr, slice.num_features * self.hidden_size)
-                    };
-                    let view = ArrayView2::from_shape((slice.num_features, self.hidden_size), data)
-                        .unwrap();
-                    return Some(gemv(&view, residual));
-                }
-            }
-        }
-
-        None // Not on fast path — caller will use resolve_gate
-    }
-
-    /// Batched gate walk: scores all features via a single BLAS `gemv`, then
-    /// extracts the top-K. Despite the name, this is batched matrix-vector —
-    /// see [`Self::gate_walk_pure`] for a true per-feature implementation.
+    /// `gate_knn()` that reports a layer without gate vectors as `None`.
     pub fn gate_walk(
         &self,
         layer: usize,
         residual: &Array1<f32>,
         top_k: usize,
     ) -> Option<Vec<(usize, f32)>> {
-        let num_features = self.num_features(layer);
-        if num_features == 0 {
-            return None;
-        }
-
-        // Get gate data as contiguous f32 (from mmap or warmed cache)
-        let gate_data: &[f32];
-        let _owned: Vec<f32>;
-
-        // Try zero-copy f32 mmap first
-        let mmap_slice = if self.gate_mmap_dtype == crate::config::dtype::StorageDtype::F32 {
-            self.gate_mmap_bytes.as_ref().and_then(|mmap| {
-                let slice = self.gate_mmap_slices.get(layer)?;
-                if slice.num_features == 0 {
-                    return None;
-                }
-                let byte_offset = slice.float_offset * 4;
-                let byte_end = byte_offset + slice.num_features * self.hidden_size * 4;
-                if byte_end > mmap.len() {
-                    return None;
-                }
-                Some(unsafe {
-                    std::slice::from_raw_parts(
-                        mmap[byte_offset..byte_end].as_ptr() as *const f32,
-                        slice.num_features * self.hidden_size,
-                    )
-                })
-            })
-        } else {
-            None
-        };
-
-        if let Some(data) = mmap_slice {
-            gate_data = data;
-        } else {
-            // Fallback: resolve gate (may clone)
-            let gate = self.resolve_gate(layer)?;
-            _owned = gate.data;
-            gate_data = &_owned;
-        }
-
-        let hidden = self.hidden_size;
-
-        // Single BLAS gemv: gate[N, hidden] × residual[hidden] → scores[N].
-        let gate_view = ArrayView2::from_shape((num_features, hidden), gate_data).unwrap();
-        let scores = gemv(&gate_view, residual);
-
-        // Top-K selection
-        let mut indexed: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
-        let k = top_k.min(indexed.len());
-        if k > 0 && k < indexed.len() {
-            indexed.select_nth_unstable_by(k, |a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap());
-            indexed.truncate(k);
-        }
-        indexed.sort_unstable_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap());
-        Some(indexed)
+        self.gate_scores(layer, residual)
+            .map(|scores| Self::top_k_from_scores(&scores, top_k))
     }
 
-    /// Gate KNN within a specific feature range (for MoE expert-scoped queries).
-    /// Only computes dot products for features [feat_start..feat_end].
-    /// Returns (global_feature_index, score) pairs.
-    pub fn gate_knn_expert(
-        &self,
-        layer: usize,
-        residual: &Array1<f32>,
-        feat_start: usize,
-        feat_end: usize,
-        top_k: usize,
-    ) -> Vec<(usize, f32)> {
-        // If promoted to heap, use heap path
-        if let Some(Some(ref matrix)) = self.gate_vectors.get(layer) {
-            let end = feat_end.min(matrix.shape()[0]);
-            if feat_start >= end {
-                return vec![];
-            }
-            let slice = matrix.slice(ndarray::s![feat_start..end, ..]);
-            let scores = gemv(&slice, residual);
-            let mut hits = Self::top_k_from_scores(&scores, top_k);
-            for hit in &mut hits {
-                hit.0 += feat_start;
-            }
-            return hits;
-        }
-
-        if let Some(ref mmap) = self.gate_mmap_bytes {
-            if let Some(slice) = self.gate_mmap_slices.get(layer) {
-                if slice.num_features == 0 || feat_start >= slice.num_features {
-                    return vec![];
-                }
-                let end = feat_end.min(slice.num_features);
-                let n_features = end - feat_start;
-
-                match self.gate_mmap_dtype {
-                    crate::config::dtype::StorageDtype::F32 => {
-                        let bpf = 4;
-                        let layer_byte_start = slice.float_offset * bpf;
-                        let expert_byte_start =
-                            layer_byte_start + feat_start * self.hidden_size * bpf;
-                        let expert_byte_end = layer_byte_start + end * self.hidden_size * bpf;
-                        if expert_byte_end > mmap.len() {
-                            return vec![];
-                        }
-                        let data = unsafe {
-                            let ptr =
-                                mmap[expert_byte_start..expert_byte_end].as_ptr() as *const f32;
-                            std::slice::from_raw_parts(ptr, n_features * self.hidden_size)
-                        };
-                        let view =
-                            ndarray::ArrayView2::from_shape((n_features, self.hidden_size), data)
-                                .unwrap();
-                        let scores = gemv(&view, residual);
-                        let mut hits = Self::top_k_from_scores(&scores, top_k);
-                        for hit in &mut hits {
-                            hit.0 += feat_start;
-                        }
-                        return hits;
-                    }
-                    crate::config::dtype::StorageDtype::F16 => {
-                        let bpf = 2;
-                        let layer_byte_start = slice.float_offset * bpf;
-                        let expert_byte_start =
-                            layer_byte_start + feat_start * self.hidden_size * bpf;
-                        let expert_byte_end = layer_byte_start + end * self.hidden_size * bpf;
-                        if expert_byte_end > mmap.len() {
-                            return vec![];
-                        }
-                        let raw = &mmap[expert_byte_start..expert_byte_end];
-                        let floats = infer_models::quant::half::decode_f16(raw);
-                        let view = ndarray::ArrayView2::from_shape(
-                            (n_features, self.hidden_size),
-                            &floats,
-                        )
-                        .unwrap();
-                        let scores = gemv(&view, residual);
-                        let mut hits = Self::top_k_from_scores(&scores, top_k);
-                        for hit in &mut hits {
-                            hit.0 += feat_start;
-                        }
-                        return hits;
-                    }
-                    crate::config::dtype::StorageDtype::Ternary => {
-                        let bytes_per_feature = self.hidden_size / 4;
-                        let layer_byte_start = slice.float_offset;
-                        let expert_byte_start = layer_byte_start + feat_start * bytes_per_feature;
-                        let expert_byte_end = layer_byte_start + end * bytes_per_feature;
-                        if expert_byte_end > mmap.len() {
-                            return vec![];
-                        }
-                        let packed = &mmap[expert_byte_start..expert_byte_end];
-                        let x = match residual.as_slice() {
-                            Some(s) => s,
-                            None => return vec![],
-                        };
-                        let cpu = infer_compute::CpuBackend;
-                        if let Some(scores_vec) =
-                            cpu.ternary_matvec(packed, x, n_features, self.hidden_size)
-                        {
-                            let scores = Array1::from_vec(scores_vec);
-                            let mut hits = Self::top_k_from_scores(&scores, top_k);
-                            for hit in &mut hits {
-                                hit.0 += feat_start;
-                            }
-                            return hits;
-                        }
-                    }
-                }
-            }
-        }
-        // Fallback: full KNN filtered (slower)
-        self.gate_knn(layer, residual, top_k * 10)
-            .into_iter()
-            .filter(|(f, _)| *f >= feat_start && *f < feat_end)
-            .take(top_k)
-            .collect()
-    }
-
+    /// NaN scores are dropped: one damaged gate row must not hide the layer's
+    /// other features, and NaN has no place in a ranking.
     fn top_k_from_scores(scores: &Array1<f32>, top_k: usize) -> Vec<(usize, f32)> {
-        let mut indexed: Vec<(usize, f32)> = scores.iter().copied().enumerate().collect();
-        let k = top_k.min(indexed.len());
-        if k > 0 && k < indexed.len() {
-            indexed.select_nth_unstable_by(k, |a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap());
-            indexed.truncate(k);
+        let by_magnitude = |a: &(usize, f32), b: &(usize, f32)| b.1.abs().total_cmp(&a.1.abs());
+        let mut indexed: Vec<(usize, f32)> = scores
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, score)| !score.is_nan())
+            .collect();
+        if top_k < indexed.len() {
+            indexed.select_nth_unstable_by(top_k, by_magnitude);
+            indexed.truncate(top_k);
         }
-        indexed.sort_unstable_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap());
+        indexed.sort_unstable_by(by_magnitude);
         indexed
     }
 
@@ -577,7 +215,7 @@ impl VectorIndex {
             return vec![];
         }
 
-        // Fast path: zero-copy f32 mmap/warmed
+        // Fast path: zero-copy f32 mmap
         let scores_2d = if let Some(s) = self.gate_scores_2d_fast(layer, x) {
             s
         } else if let Some(gate) = self.resolve_gate(layer) {
@@ -588,25 +226,17 @@ impl VectorIndex {
 
         // scores_2d is [num_features, seq_len]
         // For each position, take top-K features and union them
-        let num_features = scores_2d.shape()[0];
         let mut feature_set = std::collections::BTreeSet::new();
 
         for s in 0..seq_len {
-            let col = scores_2d.column(s);
-            let mut indexed: Vec<(usize, f32)> = col.iter().copied().enumerate().collect();
-            let k = top_k.min(num_features);
-            if k > 0 && k < indexed.len() {
-                indexed
-                    .select_nth_unstable_by(k, |a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap());
-                indexed.truncate(k);
-            }
-            feature_set.extend(indexed.iter().map(|(idx, _)| *idx));
+            let hits = Self::top_k_from_scores(&scores_2d.column(s).to_owned(), top_k);
+            feature_set.extend(hits.into_iter().map(|(idx, _)| idx));
         }
 
         feature_set.into_iter().collect()
     }
 
-    // Feature store methods (load_down/up_features, down/up_layer_matrix, warmup)
+    // Feature store methods (load_down/up_features, down/up_layer_matrix)
     // are in feature_store.rs
 
     /// Compute gate scores for all features × all positions in one BLAS gemm.
@@ -642,7 +272,7 @@ impl VectorIndex {
             }
         }
 
-        // BLAS paths — warmed f32 / mmap f32 / lazy-decoded f16.
+        // BLAS paths.
         let scores_2d = if let Some(s) = self.gate_scores_2d_fast(layer, x) {
             s
         } else {
@@ -652,7 +282,7 @@ impl VectorIndex {
         Some(scores_2d.t().to_owned())
     }
 
-    /// Zero-copy GPU gate scores for f32 mmap/warmed, single-row `x`.
+    /// Zero-copy GPU gate scores for the f32 mmap, single-row `x`.
     /// Matches `gate_scores_2d_fast` shape contract: returns [N, 1].
     fn gate_scores_2d_gpu(
         &self,
@@ -660,23 +290,9 @@ impl VectorIndex {
         x: &Array2<f32>,
         backend: &dyn infer_compute::ComputeBackend,
     ) -> Option<Array2<f32>> {
-        // Warmed cache (f32 heap).
-        {
-            let warmed = self.warmed_gates.read().unwrap();
-            if let Some(Some(ref data)) = warmed.get(layer) {
-                let nf = self
-                    .gate_mmap_slices
-                    .get(layer)
-                    .map(|s| s.num_features)
-                    .unwrap_or(0);
-                if nf > 0 {
-                    let view =
-                        ArrayView2::from_shape((nf, self.hidden_size), data.as_slice()).unwrap();
-                    if let Some(scores) = gate_gemv_gpu(&view, &x.view(), backend) {
-                        return Some(scores);
-                    }
-                }
-            }
+        // An edited layer lives on the heap; the mmap still has the old rows.
+        if matches!(self.gate_vectors.get(layer), Some(Some(_))) {
+            return None;
         }
         // f32 mmap (zero-copy, the production path for f32 gate vectors).
         if self.gate_mmap_dtype == crate::config::dtype::StorageDtype::F32 {
@@ -730,23 +346,11 @@ impl VectorIndex {
         None
     }
 
-    /// Zero-copy batch gate scores for f32 mmap/warmed — returns [features, seq].
+    /// Zero-copy batch gate scores for the f32 mmap — returns [features, seq].
     fn gate_scores_2d_fast(&self, layer: usize, x: &Array2<f32>) -> Option<Array2<f32>> {
-        // Warmed cache
-        {
-            let warmed = self.warmed_gates.read().unwrap();
-            if let Some(Some(ref data)) = warmed.get(layer) {
-                let nf = self
-                    .gate_mmap_slices
-                    .get(layer)
-                    .map(|s| s.num_features)
-                    .unwrap_or(0);
-                if nf > 0 {
-                    let view =
-                        ArrayView2::from_shape((nf, self.hidden_size), data.as_slice()).unwrap();
-                    return Some(gate_matmul(&view, &x.view()));
-                }
-            }
+        // An edited layer lives on the heap; the mmap still has the old rows.
+        if matches!(self.gate_vectors.get(layer), Some(Some(_))) {
+            return None;
         }
         // f32 mmap
         if self.gate_mmap_dtype == crate::config::dtype::StorageDtype::F32 {
@@ -770,113 +374,7 @@ impl VectorIndex {
                 }
             }
         }
-        // f16 mmap — lazy decode into cache, then borrow (no per-call clone).
-        // Holding the Mutex for the matmul is fine: forward passes are serial
-        // per-layer, and this replaces a 462MB clone with a direct view.
-        if self.gate_mmap_dtype == crate::config::dtype::StorageDtype::F16 {
-            let slice = self.gate_mmap_slices.get(layer)?;
-            if slice.num_features == 0 {
-                return None;
-            }
-            let mmap = self.gate_mmap_bytes.as_ref()?;
-            let mut cache = self.f16_decode_cache.lock().unwrap();
-            if cache.len() <= layer {
-                cache.resize(layer + 1, None);
-            }
-            let miss = cache[layer].is_none();
-            if miss {
-                let byte_offset = slice.float_offset * 2;
-                let byte_end = byte_offset + slice.num_features * self.hidden_size * 2;
-                if byte_end > mmap.len() {
-                    return None;
-                }
-                let raw = &mmap[byte_offset..byte_end];
-                cache[layer] = Some(infer_models::quant::half::decode_f16(raw));
-            }
-            self.touch_gate_cache_lru(layer, miss, &mut cache);
-            let data = cache[layer].as_ref().unwrap();
-            let view =
-                ArrayView2::from_shape((slice.num_features, self.hidden_size), data.as_slice())
-                    .unwrap();
-            return Some(gate_matmul(&view, &x.view()));
-        }
         None
-    }
-
-    /// Enable HNSW search. Indexes are built lazily on first query per layer.
-    ///
-    /// `ef_search`: beam width for search (50-200). Higher = better recall, slower.
-    pub fn enable_hnsw(&self, ef_search: usize) {
-        self.hnsw_enabled
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.hnsw_ef_search
-            .store(ef_search, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Disable HNSW, revert to brute-force matmul.
-    pub fn disable_hnsw(&self) {
-        self.hnsw_enabled
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Whether HNSW is currently enabled.
-    pub fn is_hnsw_enabled(&self) -> bool {
-        self.hnsw_enabled.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Get the gate vector matrix for a layer as owned contiguous f32.
-    /// Used by HNSW build which needs owned data.
-    fn gate_matrix_f32(&self, layer: usize) -> Option<(Vec<f32>, usize)> {
-        let gate = self.resolve_gate(layer)?;
-        Some((gate.data, gate.num_features))
-    }
-
-    /// Get or build the HNSW index for a layer (lazy).
-    fn get_or_build_hnsw(&self, layer: usize) -> bool {
-        let mut cache = self.hnsw_cache.lock().unwrap();
-        if cache.len() <= layer {
-            cache.resize_with(layer + 1, || None);
-        }
-        if cache[layer].is_some() {
-            return true;
-        }
-
-        // Build from gate vectors
-        if let Some((data, num_features)) = self.gate_matrix_f32(layer) {
-            let view = ArrayView2::from_shape((num_features, self.hidden_size), &data).unwrap();
-            let hnsw = super::hnsw::HnswLayer::build(&view, 8, 32);
-            cache[layer] = Some(hnsw);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Gate KNN via HNSW: graph search instead of brute-force matmul.
-    fn gate_knn_hnsw(
-        &self,
-        layer: usize,
-        residual: &Array1<f32>,
-        top_k: usize,
-    ) -> Option<Vec<(usize, f32)>> {
-        if !self.get_or_build_hnsw(layer) {
-            return None;
-        }
-
-        let ef = self
-            .hnsw_ef_search
-            .load(std::sync::atomic::Ordering::Relaxed);
-
-        // We need both the HNSW index and the vectors for search
-        let cache = self.hnsw_cache.lock().unwrap();
-        let hnsw = cache[layer].as_ref()?;
-
-        // Get gate matrix for dot product computation during search
-        let (data, num_features) = self.gate_matrix_f32(layer)?;
-        let view = ArrayView2::from_shape((num_features, self.hidden_size), &data).unwrap();
-
-        let results = hnsw.search(&view, residual, top_k, ef);
-        Some(results)
     }
 
     /// Adaptive gate KNN — automatically picks the fastest path per layer.
@@ -959,177 +457,11 @@ impl VectorIndex {
 }
 
 // ══════════════════════════════════════════════════════════════
-// Gate cache LRU tests
-//
-// Cover `set_gate_cache_max_layers` and `touch_gate_cache_lru` on an
-// f16 mmap-backed VectorIndex. Each `gate_knn` call at a new layer
-// lazily decodes the layer's gate matrix into `f16_decode_cache`;
-// callers should cap the number of resident decoded layers via
-// `set_gate_cache_max_layers` to bound RSS on long-running servers.
-// ══════════════════════════════════════════════════════════════
-
-#[cfg(test)]
-mod gate_cache_lru_tests {
-    use super::super::core::VectorIndex;
-    use crate::config::dtype::StorageDtype;
-    use ndarray::Array1;
-
-    /// Build a minimal f16 mmap-backed VectorIndex suitable for exercising
-    /// the f16 decode cache. `num_layers` layers, each with `num_features`
-    /// features over `hidden` dims. The gate matrix at each layer is a
-    /// scaled identity (row i, col (i % hidden) = 1.0) so a query that's
-    /// 1.0 in dim 0 always hits feature 0.
-    fn f16_mmap_index(num_layers: usize, num_features: usize, hidden: usize) -> VectorIndex {
-        let per_layer_floats = num_features * hidden;
-        let per_layer_bytes = per_layer_floats * 2; // f16
-        let total_bytes = per_layer_bytes * num_layers;
-
-        let mut anon = memmap2::MmapMut::map_anon(total_bytes).unwrap();
-
-        let mut slices = Vec::with_capacity(num_layers);
-        for l in 0..num_layers {
-            // Row i dim (i % hidden) = 1.0, zeros elsewhere.
-            let mut data = vec![0.0f32; per_layer_floats];
-            for i in 0..num_features {
-                data[i * hidden + (i % hidden)] = 1.0;
-            }
-            let bytes = infer_models::quant::half::encode_f16(&data);
-            let off = l * per_layer_bytes;
-            anon[off..off + per_layer_bytes].copy_from_slice(&bytes);
-            slices.push(super::super::types::GateLayerSlice {
-                float_offset: (l * per_layer_bytes) / 2,
-                num_features,
-            });
-        }
-
-        let mmap = anon.make_read_only().unwrap();
-        VectorIndex::new_mmap(mmap, slices, StorageDtype::F16, None, num_layers, hidden)
-    }
-
-    /// Touch layer `l` to force a gate cache decode (or a hit if already cached).
-    fn touch(idx: &VectorIndex, layer: usize) {
-        let q = Array1::from_vec(vec![1.0f32; idx.hidden_size]);
-        let _ = idx.gate_knn(layer, &q, 1);
-    }
-
-    /// Number of layers currently resident in `f16_decode_cache`.
-    fn resident_layers(idx: &VectorIndex) -> usize {
-        idx.f16_decode_cache
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|slot| slot.is_some())
-            .count()
-    }
-
-    /// Snapshot of the LRU queue, front (newest) first.
-    fn lru_snapshot(idx: &VectorIndex) -> Vec<usize> {
-        idx.gate_cache_lru.lock().unwrap().iter().copied().collect()
-    }
-
-    #[test]
-    fn unlimited_cache_grows_without_eviction() {
-        let idx = f16_mmap_index(4, 2, 4);
-        // Default cap is 0 == unlimited (historical behaviour).
-        for l in 0..4 {
-            touch(&idx, l);
-        }
-        assert_eq!(resident_layers(&idx), 4, "all 4 layers must stay resident");
-        // The LRU queue is not populated when the cap is 0 — the fast path
-        // in `touch_gate_cache_lru` bails before touching it.
-        assert_eq!(
-            lru_snapshot(&idx).len(),
-            0,
-            "LRU queue should stay empty when the cap is unlimited"
-        );
-    }
-
-    #[test]
-    fn cap_two_evicts_lru_on_third_access() {
-        let idx = f16_mmap_index(4, 2, 4);
-        idx.set_gate_cache_max_layers(2);
-
-        touch(&idx, 0);
-        touch(&idx, 1);
-        assert_eq!(resident_layers(&idx), 2);
-
-        // Third distinct layer must evict the oldest (layer 0).
-        touch(&idx, 2);
-        assert_eq!(resident_layers(&idx), 2, "cap of 2 holds");
-
-        let cache = idx.f16_decode_cache.lock().unwrap();
-        assert!(cache[0].is_none(), "layer 0 should have been evicted");
-        assert!(cache[1].is_some(), "layer 1 still cached");
-        assert!(cache[2].is_some(), "layer 2 newly cached");
-    }
-
-    #[test]
-    fn cache_hit_promotes_layer_to_newest() {
-        let idx = f16_mmap_index(4, 2, 4);
-        idx.set_gate_cache_max_layers(2);
-
-        // Populate: [0, 1]. LRU front-to-back is [1, 0] (1 newest).
-        touch(&idx, 0);
-        touch(&idx, 1);
-        assert_eq!(lru_snapshot(&idx), vec![1, 0]);
-
-        // Re-touch 0 → now 0 is newest. LRU front-to-back: [0, 1].
-        touch(&idx, 0);
-        assert_eq!(lru_snapshot(&idx), vec![0, 1]);
-
-        // Next insert should evict layer 1 (oldest), NOT layer 0.
-        touch(&idx, 2);
-        let cache = idx.f16_decode_cache.lock().unwrap();
-        assert!(cache[0].is_some(), "layer 0 was promoted on hit, must stay");
-        assert!(cache[1].is_none(), "layer 1 was oldest, must be evicted");
-        assert!(cache[2].is_some(), "layer 2 newly cached");
-    }
-
-    #[test]
-    fn shrinking_cap_evicts_down_to_new_bound() {
-        let idx = f16_mmap_index(4, 2, 4);
-        // Enable LRU first (so the cache records eviction candidates),
-        // then fill all 4 layers at the larger cap.
-        idx.set_gate_cache_max_layers(4);
-        for l in 0..4 {
-            touch(&idx, l);
-        }
-        assert_eq!(resident_layers(&idx), 4);
-        assert_eq!(lru_snapshot(&idx).len(), 4);
-
-        // Shrink to 1 — three oldest entries must be dropped immediately.
-        idx.set_gate_cache_max_layers(1);
-        assert_eq!(resident_layers(&idx), 1);
-        assert_eq!(lru_snapshot(&idx).len(), 1);
-
-        // The retained layer must be the most-recently-used one (layer 3).
-        let cache = idx.f16_decode_cache.lock().unwrap();
-        assert!(cache[3].is_some(), "newest layer should be the survivor");
-        for l in 0..3 {
-            assert!(cache[l].is_none(), "layer {l} should have been evicted");
-        }
-    }
-
-    #[test]
-    fn set_cap_zero_is_noop_on_existing_entries() {
-        let idx = f16_mmap_index(3, 2, 4);
-        idx.set_gate_cache_max_layers(2);
-        touch(&idx, 0);
-        touch(&idx, 1);
-        assert_eq!(resident_layers(&idx), 2);
-
-        // Switching back to unlimited must not evict anything.
-        idx.set_gate_cache_max_layers(0);
-        assert_eq!(resident_layers(&idx), 2);
-    }
-}
-
-// ══════════════════════════════════════════════════════════════
 // Ternary gate KNN integration tests
 //
 // End-to-end: build synthetic ternary mmap-backed VectorIndex,
 // query via gate_knn, verify correct results. Follows the
-// f16_mmap_index pattern from gate_cache_lru_tests.
+// same pattern as the other mmap-backed tests.
 // ══════════════════════════════════════════════════════════════
 
 #[cfg(test)]
@@ -1252,5 +584,63 @@ mod ternary_gate_tests {
         let packed = dtype::encode_ternary(&vals);
         let decoded = dtype::decode_ternary(&packed, vals.len());
         assert_eq!(vals, decoded);
+    }
+}
+
+#[cfg(test)]
+mod gate_scan_tests {
+    use super::super::core::VectorIndex;
+    use super::super::types::GateLayerSlice;
+    use crate::config::dtype::{encode_floats, StorageDtype};
+    use ndarray::{Array1, Array2};
+
+    /// One layer of `gates`, stored as `dtype` in a mapped file.
+    fn mapped(gates: &Array2<f32>, dtype: StorageDtype) -> VectorIndex {
+        let bytes = encode_floats(gates.as_slice().unwrap(), dtype);
+        let mut anon = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
+        anon.copy_from_slice(&bytes);
+        let slice = GateLayerSlice {
+            float_offset: 0,
+            num_features: gates.nrows(),
+        };
+        let mmap = anon.make_read_only().unwrap();
+        VectorIndex::new_mmap(mmap, vec![slice], dtype, None, 1, gates.ncols())
+    }
+
+    /// Eighths, which f16 stores exactly, in an order that is not sorted.
+    fn gates() -> Array2<f32> {
+        Array2::from_shape_fn((50, 37), |(i, j)| ((i * 7 + j * 3) % 41) as f32 / 8.0 - 2.5)
+    }
+
+    #[test]
+    fn f16_and_f32_scans_match_a_plain_dot_product() {
+        let gates = gates();
+        let query = Array1::from_shape_fn(37, |j| (j % 5) as f32 - 2.0);
+        let expected = gates.dot(&query);
+        for dtype in [StorageDtype::F32, StorageDtype::F16] {
+            let hits = mapped(&gates, dtype).gate_knn(0, &query, 50);
+            assert_eq!(hits.len(), 50);
+            for (feature, score) in &hits {
+                assert!((score - expected[*feature]).abs() < 1e-3, "{dtype}");
+            }
+            assert!(hits.windows(2).all(|w| w[0].1.abs() >= w[1].1.abs()));
+        }
+    }
+
+    #[test]
+    fn a_nan_row_does_not_hide_the_others() {
+        let mut gates = gates();
+        gates[[3, 0]] = f32::NAN;
+        let hits = mapped(&gates, StorageDtype::F32).gate_knn(0, &Array1::ones(37), 50);
+        assert_eq!(hits.len(), 49);
+        assert!(hits.iter().all(|(feature, _)| *feature != 3));
+    }
+
+    #[test]
+    fn batch_scores_see_an_edited_layer() {
+        let mut index = mapped(&gates(), StorageDtype::F32);
+        index.set_gate_vector(0, 4, &Array1::from_elem(37, 9.0));
+        let batch = index.gate_scores_batch(0, &Array2::ones((1, 37))).unwrap();
+        assert_eq!(batch[[0, 4]], 9.0 * 37.0);
     }
 }

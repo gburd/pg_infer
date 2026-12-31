@@ -531,14 +531,6 @@ fn main() {
         f16_back[2]
     );
 
-    println!(
-        "  GGML types: {}, {}, {}, {}",
-        infer_models::quant::ggml::type_name(0),
-        infer_models::quant::ggml::type_name(1),
-        infer_models::quant::ggml::type_name(2),
-        infer_models::quant::ggml::type_name(6)
-    );
-
     print!("  MXFP4 e8m0: ");
     for exp in [0u8, 126, 127, 128, 130] {
         print!("{}→{} ", exp, infer_models::quant::mxfp4::e8m0_to_f32(exp));

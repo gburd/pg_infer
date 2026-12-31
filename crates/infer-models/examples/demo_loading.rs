@@ -1,4 +1,4 @@
-//! Demonstrate model loading from a directory or GGUF file.
+//! Demonstrate model loading from a directory.
 //!
 //! Shows how infer-models loads weights, detects architecture, and exposes
 //! tensor information. Requires a model path as argument.
@@ -12,12 +12,11 @@ fn main() {
     if args.len() < 2 {
         println!("Usage: demo_loading <model_path>");
         println!();
-        println!("  model_path: directory with safetensors or a .gguf file");
+        println!("  model_path: directory with safetensors");
         println!("              also accepts HF model IDs (google/gemma-3-4b)");
         println!();
         println!("Examples:");
         println!("  cargo run -p infer-models --example demo_loading -- /path/to/gemma-3-4b");
-        println!("  cargo run -p infer-models --example demo_loading -- model.gguf");
         return;
     }
 

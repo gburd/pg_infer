@@ -40,15 +40,6 @@ Machine: M3 Max, macOS. All numbers from fresh runs (2026-04-07).
 |-------|----------|----------|-----------|---------|
 | Gemma 3 4B | 2.68ms | 0.96ms | 14.1 MB | 2.8x |
 
-## HNSW vs Brute-Force (dim=2560, M3 Max)
-
-| Features | Brute | HNSW | Build | Winner |
-|----------|-------|------|-------|--------|
-| 1,024 | 0.190ms | 0.152ms | 4.3ms | HNSW |
-| 4,096 | 3.34ms | 2.66ms | 30.7ms | HNSW |
-| 10,240 | 2.95ms | 1.70ms | 46.7ms | HNSW |
-| 28,672 | 19.7ms | 15.5ms | 158ms | HNSW |
-
 ## Mmap Zero-Copy Verified
 
 ```
@@ -74,21 +65,6 @@ Page fault:       0.064ms overhead on first cold access
 
 **A 1T model in 10.9 GB on a laptop.**
 
-## LM Head Dispatch (2026-04-19)
-
-`lm_head_knn_backend` tries three paths in order:
-
-| Path | Trigger | Latency | Notes |
-|------|---------|---------|-------|
-| Q4_0 matvec (mmap) | `lm_head_q4.bin` present | ~1ms | Explicit Q4 file |
-| Q4_0 matvec (synth) | tied-embed model + no Q4 file | ~2ms | Synthesized at load from f16 embeddings |
-| f16 gemv | tied-embed, Metal available | ~4ms | Avoids 5.6 GB f32 clone |
-| f32 BLAS fallback | all else | ~25ms | CPU only |
-
-**Synthesis**: `synthesize_lm_head_q4()` converts the `embeddings.bin` f16 mmap to Q4_0 in RAM
-at load time (one-time ~2s on Gemma 3 4B, then amortized). Reduces lm_head from 4.3ms to 2.0ms
-on M3 Max (2.2× speedup). The synthesized bytes are `vocab × (hidden/32 × 18)` = ~377 MB.
-
 ## Connection to infer-compute
 
 Vindex stores raw quantized bytes. Compute kernels dequant + multiply at inference.
@@ -97,11 +73,7 @@ Vindex stores raw quantized bytes. Compute kernels dequant + multiply at inferen
 |------------------|---------------|--------|
 | Gate KNN (f32) | `matmul_transb` | f32 BLAS |
 | Gate KNN (Q4) | `q4_matvec` | Q4_0 |
-| LM head KNN (mmap) | `q4_matvec` | Q4_0 |
-| LM head KNN (synth) | `q4_matvec` | Q4_0 synthesized at load |
-| LM head KNN (f16) | `f16_gemv` | f16 mmap |
 | K-means clustering | `matmul_transb` | f32 BLAS |
-| HNSW projection | `matmul` | f32 BLAS |
 | MoE routing | `matmul` | f32 BLAS |
 | Attention weights | stored as Q4_K/Q6_K/Q8 | Read by compute pipeline |
 | FFN interleaved | stored as Q4_0 | Read by compute pipeline |

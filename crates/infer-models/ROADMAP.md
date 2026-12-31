@@ -1,6 +1,6 @@
 # Roadmap — infer-models
 
-## Current: 12 architectures, 130 tests, safetensors + GGUF loading
+## Current: 12 architectures, safetensors loading
 
 ## P0: Complete Gemma 4 Support
 
@@ -55,12 +55,6 @@ Would require extending the trait beyond transformer assumptions (no attention k
 
 Implemented in infer-vindex `extract/streaming.rs` — mmap + on-demand per-tensor deserialize. Peak memory = 1 layer + embeddings.
 
-### GGUF quantized inference (skip dequant)
-**Effort**: Large  
-**Status**: Not started
-
-Currently GGUF tensors are dequantized to f32 during loading. For Q4_K/Q6_K formats, keep data in quantized form and pass directly to `infer-compute` Q4_K shaders. Requires a `QuantizedWeights` variant alongside `ModelWeights`.
-
 ### MLX npz/safetensors hybrid
 **Effort**: Low  
 **Status**: Partial (MLX safetensors work, npz not yet)
@@ -103,7 +97,6 @@ Current sliding window is boolean per layer. Future models may have more complex
 | GPT-OSS (PackedMxfp4) | 2026-03 | MXFP4 dequantization, packed expert keys |
 | Granite (scaling multipliers) | 2026-03 | Embedding/residual/attention/logits scaling |
 | StarCoder2 | 2026-03 | LayerNorm, bias, GELU |
-| GGUF loading | 2026-03 | Q4_0/Q4_1/Q8_0/F16/BF16 dequantization |
 | Safetensors mmap + HF cache | 2026-03 | Zero-copy loading, cache resolution |
 | drop_ffn_weights | 2026-04 | Walk-only mode saves ~13GB |
 | Gemma 4 architecture | 2026-04 | Per-layer geometry, PLE, KV sharing, V-norm, layer scalars |

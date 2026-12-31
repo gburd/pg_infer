@@ -20,6 +20,7 @@
 //! and the test fails loudly.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,10 +30,14 @@ use hyper::body::Incoming;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use infer_client::{
-    CancelToken, CancellableClient, DescribeResponse, InferResponse, RelationsResponse,
-    StatsResponse, WalkResponse,
+    BatchItem, CancelToken, CancellableClient, DescribeResponse, InferResponse, Method,
+    ModelsResponse, RelationsResponse, StatsResponse, WalkResponse,
 };
 use tokio::net::TcpListener;
+
+/// `/v1/slow` requests being served now, and the most ever at once.
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static PEAK_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 /// Records every request path the mock received, in order.
 type RequestLog = Arc<Mutex<Vec<(String, String)>>>;
@@ -100,6 +105,12 @@ async fn handle_request(
         .expect("log lock")
         .push((method.clone(), path_and_query.clone()));
 
+    let authorization = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
     // Split path and query string.
     let (path, query) = match path_and_query.split_once('?') {
         Some((p, q)) => (p.to_string(), parse_query(q)),
@@ -126,6 +137,16 @@ async fn handle_request(
                 "output":    [27, 32],
             },
         }),
+
+        ("GET", "/v1/whoami") => serde_json::json!({ "authorization": authorization }),
+
+        ("GET", "/v1/slow") => {
+            let now = IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+            PEAK_IN_FLIGHT.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            serde_json::json!({})
+        }
 
         ("GET", "/v1/describe") => {
             let entity = query.get("entity").cloned().unwrap_or_default();
@@ -389,4 +410,77 @@ fn unknown_path_yields_server_error() {
         }
         other => panic!("expected 404 ClientError::Server, got {other:?}"),
     }
+}
+
+#[test]
+fn api_key_is_sent_as_a_bearer_token() {
+    let (base, _log, _h) = spawn_mock_server();
+    let timeout = Duration::from_secs(5);
+    let whoami = |client: CancellableClient| -> serde_json::Value {
+        client
+            .get_json("/v1/whoami", &CancelToken::new())
+            .expect("whoami")
+    };
+
+    let keyed = CancellableClient::connect_with_key(&base, Some("s3cret"), timeout);
+    assert_eq!(
+        whoami(keyed.expect("client builds"))["authorization"],
+        "Bearer s3cret"
+    );
+    let plain = CancellableClient::connect(&base, timeout).expect("client builds");
+    assert!(whoami(plain)["authorization"].is_null());
+}
+
+#[test]
+fn a_large_batch_is_bounded() {
+    let (base, _log, _h) = spawn_mock_server();
+    let client = CancellableClient::connect(&base, Duration::from_secs(5)).expect("client builds");
+    let items = vec![
+        BatchItem {
+            url: "/v1/slow".into(),
+            method: Method::Get,
+            body: None,
+        };
+        100
+    ];
+    let results: Vec<Result<serde_json::Value, _>> = client
+        .batch_with_tick(items, &CancelToken::new(), || Ok(()))
+        .expect("batch");
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 100);
+    let peak = PEAK_IN_FLIGHT.load(Ordering::SeqCst);
+    assert!((2..=16).contains(&peak), "peak in flight was {peak}");
+}
+
+/// The listing shapes come from larql-server's `routes/models.rs`.
+#[test]
+fn a_model_is_found_by_id_or_alias() {
+    let listing = |json| serde_json::from_value::<ModelsResponse>(json).expect("parses");
+    let one = listing(serde_json::json!({"data": [{"id": "a", "path": "/v1"}]}));
+    assert_eq!(one.route_prefix(None), Ok("/v1".into()));
+
+    let two = listing(serde_json::json!({"data": [
+        {"id": "a", "path": "/v1/a"},
+        {"id": "b", "path": "/v1/b", "aliases": ["bee"]},
+    ]}));
+    assert_eq!(two.route_prefix(Some("bee")), Ok("/v1/b".into()));
+    assert!(two
+        .route_prefix(None)
+        .expect_err("ambiguous")
+        .contains("a, b"));
+    assert!(two.route_prefix(Some("c")).is_err());
+    assert!(listing(serde_json::json!({"data": []}))
+        .route_prefix(None)
+        .is_err());
+}
+
+/// Reading it would allocate one entry per claimed layer.
+#[test]
+fn an_absurd_layer_span_is_an_error() {
+    let span = |max: u64| {
+        serde_json::from_value::<RelationsResponse>(serde_json::json!({
+            "relations": [{"name": "r", "count": 1, "min_layer": 0, "max_layer": max}]
+        }))
+    };
+    assert!(span(100_000_000_000).is_err());
+    assert_eq!(span(2).expect("parses").relations[0].layers, [0, 1, 2]);
 }

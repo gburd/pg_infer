@@ -12,7 +12,7 @@ use crate::registry;
 ///
 /// Local (mmap) registration — the default:
 /// ```sql
-/// SELECT infer_create_model('qwen05b', '/data/qwen.vindex');
+/// SELECT infer_create_model('qwen05b', 'qwen.vindex');
 /// ```
 ///
 /// Remote registration (points at a larql-server):
@@ -21,17 +21,13 @@ use crate::registry;
 /// ```
 ///
 /// `source` is either:
-/// - An absolute path to an existing `.vindex/` directory, or
-/// - A relative path resolved under `infer.data_directory`.
-/// HuggingFace auto-download is declared but not yet wired.
+/// - A vindex directory under `infer.data_directory`, relative or absolute, or
+/// - An `hf://user/repo` path, when `infer.auto_download` is on.
 #[pg_extern]
 fn infer_create_model(
     model_name: &str,
     source: &str,
-    extract_level: default!(Option<&str>, "NULL"),
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let _level = extract_level.unwrap_or("browse");
-
     let vindex_path = resolve_source(source)?;
 
     // Validate the vindex loads before persisting anything.
@@ -51,6 +47,7 @@ fn infer_create_model(
         vocab_size,
         "local",
         None,
+        None,
     )?;
 
     registry::evict(model_name);
@@ -65,41 +62,59 @@ fn infer_create_model(
 ///
 /// The server is contacted at registration time so `/v1/stats` can be
 /// cached into `infer.models`.  Subsequent queries run against the
-/// server's shared vindex and activation cache.
+/// server.  Without `server_url`, the model follows
+/// `infer.default_server_url`.
 ///
 /// ```sql
 /// SELECT infer_create_model_remote('gemma4b', 'http://localhost:8080');
 /// SELECT infer_create_model_remote('shared', 'http://pg-infer-server:8080');
+/// -- A server started with --dir holds several models; name the one to use:
+/// SELECT infer_create_model_remote('qwen', 'http://pg-infer-server:8080',
+///                                  server_model => 'qwen-0.5b-instruct');
 /// ```
 #[pg_extern]
 fn infer_create_model_remote(
     model_name: &str,
-    server_url: &str,
+    server_url: default!(Option<&str>, "NULL"),
+    server_model: default!(Option<&str>, "NULL"),
 ) -> Result<String, Box<dyn std::error::Error>> {
     use crate::backend::remote::RemoteBackend;
 
+    let url = server_url
+        .map(str::to_string)
+        .or_else(gucs::default_server_url)
+        .ok_or_else(|| {
+            PgInferError::Config("pass server_url or set infer.default_server_url".into())
+        })?;
     // Probe the server.  This also validates the URL.
-    let backend = RemoteBackend::connect(server_url, gucs::remote_timeout())?;
+    let backend = RemoteBackend::connect(
+        &url,
+        server_model,
+        gucs::server_api_key()?.as_deref(),
+        gucs::remote_timeout(),
+        crate::interrupt::pg_interrupt_tick,
+    )?;
     let num_layers = backend.num_layers as i32;
     let hidden_size = backend.hidden_size as i32;
 
     upsert_registry(
         model_name,
         "",
-        server_url,
+        &url,
         "remote",
         num_layers,
         hidden_size,
         0,
         "remote",
-        Some(server_url),
+        server_url,
+        server_model,
     )?;
 
     registry::evict(model_name);
 
     Ok(format!(
         "model '{}' registered (remote={}, {} layers, hidden={})",
-        model_name, server_url, num_layers, hidden_size
+        model_name, url, num_layers, hidden_size
     ))
 }
 
@@ -114,12 +129,14 @@ fn upsert_registry(
     vocab_size: i32,
     backend: &str,
     server_url: Option<&str>,
+    server_model: Option<&str>,
 ) -> Result<(), PgInferError> {
     Spi::run_with_args(
         "INSERT INTO infer.models \
              (model_name, vindex_path, source, extract_level, \
-              num_layers, hidden_size, vocab_size, backend, server_url) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+              num_layers, hidden_size, vocab_size, backend, server_url, \
+              server_model) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
          ON CONFLICT (model_name) DO UPDATE SET \
              vindex_path   = EXCLUDED.vindex_path, \
              source        = EXCLUDED.source, \
@@ -129,6 +146,7 @@ fn upsert_registry(
              vocab_size    = EXCLUDED.vocab_size, \
              backend       = EXCLUDED.backend, \
              server_url    = EXCLUDED.server_url, \
+             server_model  = EXCLUDED.server_model, \
              registered_at = NOW()",
         &[
             DatumWithOid::from(model_name),
@@ -140,6 +158,7 @@ fn upsert_registry(
             DatumWithOid::from(vocab_size),
             DatumWithOid::from(backend),
             DatumWithOid::from(server_url),
+            DatumWithOid::from(server_model),
         ],
     )?;
     Ok(())
@@ -248,6 +267,7 @@ fn infer_create_model_grid(
     let backend = GridBackend::connect(
         effective_model_id,
         &grid_url,
+        gucs::server_api_key()?,
         gucs::grid_poll_interval(),
         gucs::remote_timeout(),
     )?;
@@ -265,6 +285,7 @@ fn infer_create_model_grid(
         0,
         "grid",
         Some(effective_model_id),
+        None,
     )?;
 
     registry::evict(model_name);
@@ -275,9 +296,8 @@ fn infer_create_model_grid(
     ))
 }
 
-/// Register multiple models from a single remote server in one call.
-///
-/// Returns the count of successfully registered models.
+/// Register several models of one remote server in one call, each under its
+/// own id or alias on that server.  Returns how many were registered.
 ///
 /// ```sql
 /// SELECT infer_create_models_remote(
@@ -290,36 +310,15 @@ fn infer_create_models_remote(
     model_names: Vec<String>,
     server_url: &str,
 ) -> Result<i32, Box<dyn std::error::Error>> {
-    use crate::backend::remote::RemoteBackend;
-
-    // Probe once to get server stats.
-    let backend = RemoteBackend::connect(server_url, gucs::remote_timeout())?;
-    let num_layers = backend.num_layers as i32;
-    let hidden_size = backend.hidden_size as i32;
-
-    let mut count = 0i32;
-    for model_name in &model_names {
-        upsert_registry(
-            model_name,
-            "",
-            server_url,
-            "remote",
-            num_layers,
-            hidden_size,
-            0,
-            "remote",
-            Some(server_url),
-        )?;
-        registry::evict(model_name);
-        count += 1;
+    for name in &model_names {
+        infer_create_model_remote(name, Some(server_url), Some(name))?;
     }
-
-    Ok(count)
+    Ok(model_names.len() as i32)
 }
 
 /// Detect a colocated larql-server by probing well-known Unix socket paths.
 ///
-/// Returns the detected socket URL (e.g. `uds:///tmp/larql.sock`) or NULL.
+/// Returns the detected socket URL (e.g. `uds:///run/larql.sock`) or NULL.
 ///
 /// ```sql
 /// SELECT infer_detect_server();
@@ -366,26 +365,13 @@ fn resolve_source(source: &str) -> Result<String, PgInferError> {
         return Ok(local_path.to_string_lossy().to_string());
     }
 
-    // HuggingFace model ID (contains '/' but is not a local path).
-    if source.contains('/') && !Path::new(source).exists() {
-        return Err(PgInferError::Config(format!(
-            "Model ID '{}' requires extraction to vindex format. \
-             Use 'larql extract {}' CLI or provide a pre-built vindex via 'hf://<repo>'.",
-            source, source
-        )));
-    }
-
     let data_dir = resolve_data_directory();
-
-    let resolved = if Path::new(source).is_absolute() {
-        PathBuf::from(source)
-    } else {
-        data_dir.join(source)
-    };
-
-    let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
-
-    let canonical_data_dir = data_dir.canonicalize().unwrap_or_else(|_| data_dir.clone());
+    let missing =
+        |path: &Path, e| PgInferError::Config(format!("no vindex at {}: {e}", path.display()));
+    // An absolute source replaces data_dir here, and is checked below.
+    let path = data_dir.join(source);
+    let canonical = path.canonicalize().map_err(|e| missing(&path, e))?;
+    let canonical_data_dir = data_dir.canonicalize().map_err(|e| missing(&data_dir, e))?;
 
     if !canonical.starts_with(&canonical_data_dir) {
         return Err(PgInferError::PathNotPermitted {
@@ -396,3 +382,23 @@ fn resolve_source(source: &str) -> Result<String, PgInferError> {
 
     Ok(canonical.to_string_lossy().into_owned())
 }
+
+// Registering a model makes the server read files, download, or connect to a
+// URL of the caller's choice, so it is for whoever the owner grants it to.
+extension_sql!(
+    r#"
+REVOKE EXECUTE ON FUNCTION infer_create_model(text, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION infer_create_model_remote(text, text, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION infer_create_models_remote(text[], text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION infer_create_model_grid(text, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION infer_drop_model(text) FROM PUBLIC;
+"#,
+    name = "infer_registration_privileges",
+    requires = [
+        infer_create_model,
+        infer_create_model_remote,
+        infer_create_models_remote,
+        infer_create_model_grid,
+        infer_drop_model
+    ],
+);

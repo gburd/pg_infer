@@ -66,9 +66,25 @@ pub fn f32_to_bf16(value: f32) -> u16 {
 
 /// Decode f16 byte slice to f32 vec.
 pub fn decode_f16(data: &[u8]) -> Vec<f32> {
-    data.chunks_exact(2)
-        .map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
-        .collect()
+    let mut out = vec![0.0f32; data.len() / 2];
+    decode_f16_into(data, &mut out);
+    out
+}
+
+/// Decode little-endian f16 bytes into `out`, using the CPU's conversion
+/// instructions when it has them.  Stops at the shorter of the two.
+pub fn decode_f16_into(data: &[u8], out: &mut [f32]) {
+    use half::slice::HalfFloatSliceExt;
+    // SAFETY: any bit pattern is a valid f16.
+    let (head, halves, _) = unsafe { data.align_to::<half::f16>() };
+    if head.is_empty() && cfg!(target_endian = "little") {
+        let n = halves.len().min(out.len());
+        halves[..n].convert_to_f32_slice(&mut out[..n]);
+    } else {
+        for (o, b) in out.iter_mut().zip(data.chunks_exact(2)) {
+            *o = f16_to_f32(u16::from_le_bytes([b[0], b[1]]));
+        }
+    }
 }
 
 /// Decode bf16 byte slice to f32 vec.

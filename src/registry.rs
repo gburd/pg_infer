@@ -1,14 +1,15 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use ndarray::Array2;
+use ndarray::Array1;
 use once_cell::sync::Lazy;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 
-use infer_vindex::{FeatureMeta, SilentLoadCallbacks, VectorIndex, VindexConfig};
+use infer_vindex::{EmbeddingTable, FeatureMeta, SilentLoadCallbacks, VectorIndex, VindexConfig};
 
 use crate::backend::{grid::GridBackend, mmap::MmapBackend, remote::RemoteBackend, Backend};
 use crate::error::PgInferError;
@@ -32,12 +33,9 @@ static TOTAL_QUERIES: AtomicU64 = AtomicU64::new(0);
 /// `MmapBackend` wraps an `Arc<ModelHandle>`; remote-only backends don't
 /// hold one.  Everything in this struct is demand-paged from disk.
 pub struct ModelHandle {
-    pub embeddings: Array2<f32>,
-    pub embed_scale: f32,
-    pub tokenizer: infer_vindex::tokenizers::Tokenizer,
+    embeddings: EmbeddingTable,
+    pub tokenizer: Arc<infer_vindex::tokenizers::Tokenizer>,
     pub config: VindexConfig,
-    #[cfg_attr(not(feature = "inference"), allow(dead_code))]
-    pub path: PathBuf,
     backend: ModelBackend,
 }
 
@@ -52,6 +50,17 @@ unsafe impl Send for ModelBackend {}
 unsafe impl Sync for ModelBackend {}
 
 impl ModelHandle {
+    /// The scaled embedding of one token.  Errors when the tokenizer produced
+    /// an id the embedding matrix does not cover.
+    pub fn embed_token(&self, token: u32) -> Result<Array1<f32>, PgInferError> {
+        self.embeddings.row(token).ok_or_else(|| {
+            PgInferError::Config(format!(
+                "tokenizer.json produced token {token}, but the model has {} embeddings",
+                self.config.vocab_size
+            ))
+        })
+    }
+
     pub fn gate_knn(
         &self,
         layer: usize,
@@ -77,7 +86,9 @@ impl ModelHandle {
 
     pub fn approx_resident_bytes(&self) -> usize {
         match &self.backend {
-            ModelBackend::Mmap { vindex } => vindex.approx_resident_bytes(),
+            ModelBackend::Mmap { vindex } => {
+                vindex.approx_resident_bytes() + self.embeddings.mapped_bytes()
+            }
         }
     }
 }
@@ -87,6 +98,7 @@ impl ModelHandle {
 // ---------------------------------------------------------------------------
 
 struct CacheEntry {
+    row: BackendRow,
     backend: Arc<dyn Backend>,
     resident_bytes: usize,
 }
@@ -123,8 +135,14 @@ impl BackendCache {
         self.lru.push(name.to_string());
     }
 
-    /// Insert a new backend and evict LRU entries if over budget.
-    fn insert(&mut self, name: String, backend: Arc<dyn Backend>) {
+    /// Insert a new backend and evict LRU entries if over budget.  Returns the
+    /// total size when it is still over budget afterwards.
+    fn insert(
+        &mut self,
+        name: String,
+        row: BackendRow,
+        backend: Arc<dyn Backend>,
+    ) -> Option<usize> {
         let resident_bytes = backend.approx_resident_bytes();
 
         // Remove old entry if re-inserting (reload scenario).
@@ -136,6 +154,7 @@ impl BackendCache {
         self.entries.insert(
             name.clone(),
             CacheEntry {
+                row,
                 backend,
                 resident_bytes,
             },
@@ -143,34 +162,19 @@ impl BackendCache {
         self.total_bytes += resident_bytes;
         self.lru.push(name.clone());
 
-        self.evict_if_needed(&name);
+        self.evict_if_needed(&name)
     }
 
     /// Evict oldest entries until under budget, skipping `keep`.
-    fn evict_if_needed(&mut self, keep: &str) {
+    fn evict_if_needed(&mut self, keep: &str) -> Option<usize> {
         let max_bytes = gucs::MAX_MEMORY_MB.get() as usize * 1024 * 1024;
-        if max_bytes == 0 {
-            return; // unlimited
-        }
-
-        while self.total_bytes > max_bytes && self.lru.len() > 1 {
-            // Find the oldest entry that isn't the one we just accessed.
-            let victim = match self.lru.iter().find(|n| *n != keep).cloned() {
-                Some(v) => v,
-                None => break,
+        while self.total_bytes > max_bytes {
+            let Some(victim) = self.lru.iter().find(|n| *n != keep).cloned() else {
+                break;
             };
             self.remove(&victim);
         }
-
-        // Warn if still over budget (single model exceeds limit).
-        if self.total_bytes > max_bytes {
-            tracing::warn!(
-                model = %keep,
-                budget_mb = max_bytes / (1024 * 1024),
-                actual_mb = self.total_bytes / (1024 * 1024),
-                "model exceeds infer.max_memory budget; consider increasing the limit"
-            );
-        }
+        (self.total_bytes > max_bytes).then_some(self.total_bytes)
     }
 
     fn remove(&mut self, name: &str) {
@@ -182,16 +186,22 @@ impl BackendCache {
         self.lru.retain(|n| n != name);
     }
 
-    fn get(&self, name: &str) -> Option<&Arc<dyn Backend>> {
-        self.entries.get(name).map(|e| &e.backend)
-    }
-
-    fn contains_key(&self, name: &str) -> bool {
-        self.entries.contains_key(name)
+    /// The cached backend for `name`, if it was built from this same `row`.
+    fn get(&mut self, name: &str, row: &BackendRow) -> Option<Arc<dyn Backend>> {
+        let entry = self.entries.get(name).filter(|e| e.row == *row)?;
+        let backend = Arc::clone(&entry.backend);
+        self.touch(name);
+        Some(backend)
     }
 }
 
 static BACKEND_CACHE: Lazy<Mutex<BackendCache>> = Lazy::new(|| Mutex::new(BackendCache::new()));
+
+fn lock_cache() -> Result<MutexGuard<'static, BackendCache>, PgInferError> {
+    BACKEND_CACHE
+        .lock()
+        .map_err(|e| PgInferError::Internal(format!("cache lock poisoned: {e}")))
+}
 
 /// Resolve the model name for a query function.
 ///
@@ -206,7 +216,7 @@ pub fn resolve_model_name(explicit: Option<&str>) -> Result<String, PgInferError
 
 /// Run a closure against the named model's backend.
 ///
-/// On cache miss the backend is loaded according to the model's row in
+/// Unless cached, the backend is loaded according to the model's row in
 /// `infer.models` (`backend = 'local'` → mmap, `backend = 'remote'` →
 /// `RemoteBackend::connect`).  The `Arc` is cloned and the mutex is
 /// released before calling `f`, so the closure does not block other
@@ -219,27 +229,35 @@ where
 
     TOTAL_QUERIES.fetch_add(1, Ordering::Relaxed);
 
-    let handle = {
-        let mut cache = BACKEND_CACHE
-            .lock()
-            .map_err(|e| PgInferError::Internal(format!("cache lock poisoned: {}", e)))?;
+    // Look the model up on every call, not only on a miss: another session may
+    // have replaced or dropped it, and the current role has to be allowed to
+    // read the registry.
+    let row = fetch_backend_row(model_name)?;
+    let cached = lock_cache()?.get(model_name, &row);
 
-        if !cache.contains_key(model_name) {
-            CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!("cache miss, loading backend");
-            let backend = load_backend(model_name)?;
-            cache.insert(model_name.to_string(), backend);
-        } else {
+    let handle = match cached {
+        Some(backend) => {
             CACHE_HITS.fetch_add(1, Ordering::Relaxed);
-            cache.touch(model_name);
+            backend
         }
-
-        Arc::clone(
-            cache
-                .get(model_name)
-                .ok_or_else(|| PgInferError::Internal("cache entry missing after insert".into()))?,
-        )
-    }; // lock released
+        None => {
+            CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+            // Neither loading nor logging may happen under the cache lock.  A
+            // panic would poison it, and a log call can be cancelled by a
+            // longjmp that leaves it locked forever.
+            let backend = load_backend(model_name, &row)?;
+            let over_budget =
+                lock_cache()?.insert(model_name.to_string(), row, Arc::clone(&backend));
+            if let Some(bytes) = over_budget {
+                tracing::warn!(
+                    model = %model_name,
+                    mapped_mb = bytes / (1024 * 1024),
+                    "model exceeds infer.max_memory; consider raising it"
+                );
+            }
+            backend
+        }
+    };
 
     f(&*handle)
 }
@@ -267,17 +285,24 @@ pub fn evict(model_name: &str) {
 // Model loading
 // ---------------------------------------------------------------------------
 
-/// Row-subset describing how to instantiate a backend.
+/// What a backend is built from.  A cached one is reused while this is equal.
+#[derive(PartialEq)]
 struct BackendRow {
     vindex_path: String,
     backend: String,
     server_url: Option<String>,
+    server_model: Option<String>,
+    /// Seconds since the epoch.  Tells a re-registration of the same path from
+    /// the original.
+    registered_at: f64,
+    timeout: Duration,
 }
 
 fn fetch_backend_row(model_name: &str) -> Result<BackendRow, PgInferError> {
     let row = Spi::connect(|client| {
         let mut result = client.select(
-            "SELECT vindex_path, backend, server_url \
+            "SELECT vindex_path, backend, server_url, server_model, \
+                    extract(epoch FROM registered_at)::float8 \
              FROM infer.models WHERE model_name = $1",
             Some(1),
             &[DatumWithOid::from(model_name)],
@@ -286,11 +311,17 @@ fn fetch_backend_row(model_name: &str) -> Result<BackendRow, PgInferError> {
         if let Some(row) = result.next() {
             let vindex_path: String = row.get(1)?.unwrap_or_default();
             let backend: String = row.get(2)?.unwrap_or_else(|| "local".to_string());
-            let server_url: Option<String> = row.get(3)?;
+            let mut server_url: Option<String> = row.get(3)?;
+            if backend == "remote" {
+                server_url = server_url.or_else(gucs::default_server_url);
+            }
             return Ok::<_, pgrx::spi::SpiError>(Some(BackendRow {
                 vindex_path,
                 backend,
                 server_url,
+                server_model: row.get(4)?,
+                registered_at: row.get(5)?.unwrap_or_default(),
+                timeout: gucs::remote_timeout(),
             }));
         }
         Ok(None)
@@ -301,23 +332,22 @@ fn fetch_backend_row(model_name: &str) -> Result<BackendRow, PgInferError> {
     })
 }
 
-fn load_backend(model_name: &str) -> Result<Arc<dyn Backend>, PgInferError> {
-    let row = fetch_backend_row(model_name)?;
-
+fn load_backend(model_name: &str, row: &BackendRow) -> Result<Arc<dyn Backend>, PgInferError> {
     match row.backend.as_str() {
         "remote" => {
-            let url = row
-                .server_url
-                .or_else(gucs::default_server_url)
-                .ok_or_else(|| {
-                    PgInferError::Internal(format!(
-                        "model '{}' uses backend='remote' but no server_url \
-                         is set (neither on the row nor in \
-                         infer.default_server_url)",
-                        model_name
-                    ))
-                })?;
-            let backend = RemoteBackend::connect(&url, gucs::remote_timeout())?;
+            let url = row.server_url.as_deref().ok_or_else(|| {
+                PgInferError::Config(format!(
+                    "model '{model_name}' has no server_url, and \
+                     infer.default_server_url is not set"
+                ))
+            })?;
+            let backend = RemoteBackend::connect(
+                url,
+                row.server_model.as_deref(),
+                gucs::server_api_key()?.as_deref(),
+                row.timeout,
+                crate::interrupt::pg_interrupt_tick,
+            )?;
             Ok(Arc::new(backend))
         }
         "local" | "" => {
@@ -331,12 +361,13 @@ fn load_backend(model_name: &str) -> Result<Arc<dyn Backend>, PgInferError> {
                     model_name
                 ))
             })?;
-            let model_id = row.server_url.unwrap_or_else(|| model_name.to_string());
+            let model_id = row.server_url.as_deref().unwrap_or(model_name);
             let backend = GridBackend::connect(
-                &model_id,
+                model_id,
                 &grid_url,
+                gucs::server_api_key()?,
                 gucs::grid_poll_interval(),
-                gucs::remote_timeout(),
+                row.timeout,
             )?;
             Ok(Arc::new(backend))
         }
@@ -354,53 +385,27 @@ pub fn load_from_path(path: &Path) -> Result<ModelHandle, PgInferError> {
     // Load the vindex (gate vectors + metadata, mmap'd).
     let vindex = VectorIndex::load_vindex(path, &mut callbacks)?;
 
-    // Cap the f16 decode cache to prevent unbounded memory growth.
-    // Each decoded layer is ~112 MB for a 3B model (14336 × 2048 × 4).
-    let cache_cap = gucs::gate_cache_max_layers();
-    if cache_cap > 0 {
-        vindex.set_gate_cache_max_layers(cache_cap);
-    }
-
-    // Pre-decode f16 → f32 for all layers if warmup is enabled.
-    if gucs::warmup_on_load() {
-        vindex.warmup();
-    }
-
-    // Enable HNSW approximate search if configured.
-    if gucs::use_hnsw() {
-        vindex.enable_hnsw(gucs::hnsw_ef_search());
-
-        if gucs::build_hnsw_on_load() {
-            pgrx::log!(
-                "Building HNSW indexes for all {} layers...",
-                vindex.num_layers
-            );
-            for layer in 0..vindex.num_layers {
-                let dummy_vec = ndarray::Array1::<f32>::zeros(vindex.hidden_size);
-                let _ = vindex.gate_knn(layer, &dummy_vec, 1);
-
-                if layer > 0 && (layer + 1) % 10 == 0 {
-                    pgrx::log!(
-                        "  Built HNSW for {}/{} layers",
-                        layer + 1,
-                        vindex.num_layers
-                    );
-                }
-            }
-            pgrx::log!("HNSW build complete for all {} layers", vindex.num_layers);
-        }
-    }
+    // Both files are optional in the format, because a client that only runs
+    // attention needs neither.  Every function here needs both, and without
+    // them each query would return no rows instead of an error.
+    let tokenizer = vindex
+        .tokenizer()
+        .filter(|_| vindex.total_gate_vectors() > 0 && vindex.total_down_meta() > 0)
+        .ok_or_else(|| {
+            PgInferError::Config(format!(
+                "{} has no gate vectors or no feature metadata; pg_infer needs \
+                 gate_vectors.bin and down_meta.bin",
+                path.display()
+            ))
+        })?;
 
     let config = infer_vindex::load_vindex_config(path)?;
-    let (embeddings, embed_scale) = infer_vindex::load_vindex_embeddings(path)?;
-    let tokenizer = infer_vindex::load_vindex_tokenizer(path)?;
+    let embeddings = EmbeddingTable::open(path, &config)?;
 
     Ok(ModelHandle {
         embeddings,
-        embed_scale,
         tokenizer,
         config,
-        path: path.to_path_buf(),
         backend: ModelBackend::Mmap { vindex },
     })
 }

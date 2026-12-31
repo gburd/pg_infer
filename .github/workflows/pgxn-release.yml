@@ -137,6 +137,7 @@ jobs:
           cargo install cargo-pgrx --version 0.19.4 --locked
           cargo pgrx init --pg18 download
           cargo test --workspace --exclude pg_infer
+          cargo pgrx test pg18
 
       - name: Build source distribution
         if: steps.check.outputs.skip != 'true'

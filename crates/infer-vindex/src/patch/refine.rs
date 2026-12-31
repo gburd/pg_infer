@@ -66,7 +66,7 @@ pub struct RefineResult {
 ///
 /// The decoy residuals are taken in their full original space (no
 /// per-layer slicing). Callers should supply residuals captured at the
-/// install layer, which is what `infer-inference` produces.
+/// install layer, which is what `larql-inference` produces.
 ///
 /// Empty input returns an empty result with `median_retained = 1.0`.
 pub fn refine_gates(inputs: &[RefineInput], decoy_residuals: &[Array1<f32>]) -> RefineResult {

@@ -1,8 +1,6 @@
 //! Build callbacks and utilities for vindex construction.
 //!
-//! The full build pipeline (EXTRACT) lives in `infer-inference` because it
-//! needs the clustering module. This module provides the callback trait and
-//! shared utilities that both the build pipeline and weight writer use.
+//! Shared by the build pipeline and the weight writer.
 
 /// Callbacks for index build progress.
 pub trait IndexBuildCallbacks {

@@ -14,9 +14,9 @@
 //!
 //! ## Module map
 //!
-//! - `extract`:    build a vindex from `safetensors` / GGUF.
+//! - `extract`:    build a vindex from `safetensors`.
 //! - `format`:     on-disk layout, checksums, HF Hub publish/resolve.
-//! - `index`:      `VectorIndex`, gate KNN, walk, HNSW, MoE router, residency.
+//! - `index`:      `VectorIndex`, gate KNN, walk, MoE router, residency.
 //! - `patch`:      `PatchedVindex` overlay, `KnnStore`, refine pass.
 //! - `storage`:    `StorageEngine` lifecycle, MEMIT decomposition (`memit_solve`).
 //! - `clustering`: kmeans + offset/cluster labelling.
@@ -79,9 +79,9 @@ pub use extract::{
 pub use format::checksums;
 pub use format::down_meta;
 pub use format::load::{
-    load_feature_labels, load_vindex_config, load_vindex_embeddings, load_vindex_tokenizer,
+    load_feature_labels, load_vindex_config, load_vindex_tokenizer, EmbeddingTable,
 };
-// Model loading: use infer_models::{load_model_dir, resolve_model_path, load_gguf} directly
+// Model loading: use infer_models::{load_model_dir, resolve_model_path} directly
 pub use format::huggingface::{
     dataset_repo_exists, download_hf_weights, ensure_collection, fetch_collection_items,
     is_hf_path, publish_vindex, publish_vindex_with_opts, repo_exists, resolve_hf_vindex,

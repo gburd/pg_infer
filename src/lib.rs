@@ -4,13 +4,6 @@ use pgrx::prelude::*;
 
 pgrx::pg_module_magic!();
 
-mod am;
-mod am_build;
-mod am_cost;
-mod am_options;
-#[allow(dead_code)]
-mod am_pages;
-mod am_scan;
 mod backend;
 mod error;
 mod fn_cache;
@@ -25,13 +18,11 @@ mod fn_walk;
 mod gucs;
 mod helpers;
 #[allow(dead_code)]
-mod hnsw;
 mod interrupt;
 mod model_mgmt;
 mod registry;
 mod relation_classify;
 #[allow(dead_code)]
-mod sq8;
 mod tracing_layer;
 
 // Bootstrap the infer schema and model registry table during CREATE EXTENSION.
@@ -52,8 +43,12 @@ extension_sql!(
         vocab_size    INT,
         backend       TEXT NOT NULL DEFAULT 'local',
         server_url    TEXT,
+        server_model  TEXT,
         registered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    -- Registrations are user data, so pg_dump has to carry them.
+    SELECT pg_catalog.pg_extension_config_dump('infer.models', '');
 "#,
     name = "bootstrap_schema",
 );
@@ -113,7 +108,294 @@ pub mod pg_test {
 #[cfg(any(test, feature = "pg_test"))]
 #[pg_schema]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use pgrx::prelude::*;
+
+    const WORDS: [&str; 6] = ["France", "Paris", "Berlin", "banana", "capital", "[UNK]"];
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// Write a two-layer vindex under the data directory and return its path.
+    ///
+    /// Embeddings are one-hot, so a word's score for a feature is the gate
+    /// row's entry at that word's index, and every expected value below can be
+    /// read off `gates`.  Scores stay under 1.0, as on a real small model.
+    fn write_vindex(name: &str) -> PathBuf {
+        let data_dir = Spi::get_one::<String>("SELECT current_setting('data_directory')")
+            .expect("query failed")
+            .expect("data_directory is set");
+        let dir = Path::new(&data_dir).join("infer").join(name);
+        std::fs::create_dir_all(&dir).expect("create vindex dir");
+
+        // Rows are features; columns are France, Paris, Berlin, banana, ...
+        let gates: [[f32; 6]; 3] = [
+            [0.90, 0.80, 0.10, 0.0, 0.0, 0.0],
+            [0.05, 0.00, 0.70, 0.0, 0.0, 0.0],
+            [-0.95, 0.00, 0.00, 0.0, 0.0, 0.0],
+        ];
+        // Each feature's top token, then one coherent secondary token.
+        let tokens: [[u32; 2]; 3] = [[1, 4], [2, 4], [3, 4]];
+
+        let mut gate_file = Vec::new();
+        let mut down_meta = Vec::new();
+        for word in [0x444D_4554u32, 1, 2, 2] {
+            down_meta.extend(word.to_le_bytes());
+        }
+        for _layer in 0..2 {
+            gate_file.extend(gates.iter().flat_map(|row| f32_bytes(row)));
+            down_meta.extend((gates.len() as u32).to_le_bytes());
+            for [top, second] in tokens {
+                down_meta.extend(top.to_le_bytes());
+                down_meta.extend(0.5f32.to_le_bytes());
+                for id in [top, second] {
+                    down_meta.extend(id.to_le_bytes());
+                    down_meta.extend(1.0f32.to_le_bytes());
+                }
+            }
+        }
+        let identity: Vec<f32> = (0..36)
+            .map(|i| if i % 7 == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let vocab: serde_json::Map<String, serde_json::Value> = WORDS
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (w.to_string(), i.into()))
+            .collect();
+        let layer_bytes = gate_file.len() / 2;
+        let index = serde_json::json!({
+            "version": 2, "model": "test/tiny", "family": "test",
+            "num_layers": 2, "hidden_size": 6, "intermediate_size": 3,
+            "vocab_size": 6, "embed_scale": 1.0, "dtype": "f32", "down_top_k": 2,
+            "layers": [
+                {"layer": 0, "num_features": 3, "offset": 0, "length": layer_bytes},
+                {"layer": 1, "num_features": 3, "offset": layer_bytes, "length": layer_bytes},
+            ],
+        });
+        let tokenizer = serde_json::json!({
+            "version": "1.0", "added_tokens": [],
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]"},
+        });
+        for (file, bytes) in [
+            ("gate_vectors.bin", gate_file),
+            ("down_meta.bin", down_meta),
+            ("embeddings.bin", f32_bytes(&identity)),
+            ("index.json", index.to_string().into_bytes()),
+            ("tokenizer.json", tokenizer.to_string().into_bytes()),
+        ] {
+            std::fs::write(dir.join(file), bytes).expect("write vindex file");
+        }
+        dir
+    }
+
+    /// Register a fresh tiny model and make it the session default.
+    fn register(name: &str) {
+        let dir = write_vindex(name);
+        Spi::run(&format!(
+            "SELECT infer_create_model('{name}', '{}'); SET infer.default_model = '{name}'",
+            dir.display()
+        ))
+        .expect("register model");
+    }
+
+    #[pg_test]
+    fn test_describe_with_default_settings() {
+        register("describe");
+        // France scores 0.90 on Paris and 0.05 on Berlin.  The adaptive
+        // threshold keeps the first; a fixed 5.0 used to drop both.
+        let targets = Spi::get_one::<String>(
+            "SELECT string_agg(target || ' ' || round(gate_score::numeric, 2), ',') \
+             FROM describe('France')",
+        );
+        assert_eq!(targets, Ok(Some("Paris 0.90".into())));
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT count(*) FROM describe('France', threshold => 0.01)"),
+            Ok(Some(2))
+        );
+        assert_eq!(
+            Spi::get_one::<bool>("SELECT 'France' @> 'Paris' AND NOT 'France' @> 'banana'"),
+            Ok(Some(true))
+        );
+    }
+
+    #[pg_test]
+    fn test_walk_ranks_by_magnitude() {
+        register("walk");
+        let hits = Spi::get_one::<String>(
+            "SELECT string_agg(concept, ',' ORDER BY abs(gate_score) DESC) \
+             FROM walk('France', top => 2) WHERE layer = 1",
+        );
+        assert_eq!(hits, Ok(Some("banana,Paris".into())));
+        assert_eq!(
+            Spi::get_one::<String>("SELECT token FROM nearest_to('Berlin', layer => 0, top => 1)"),
+            Ok(Some("Berlin".into()))
+        );
+    }
+
+    #[pg_test(error = "configuration error: top must be at least 1, got 0")]
+    fn test_top_zero_is_refused() {
+        register("topzero");
+        Spi::run("SELECT * FROM walk('France', top => 0)").expect("raises");
+    }
+
+    #[pg_test]
+    fn test_similarity_operators_agree() {
+        register("similar");
+        Spi::run(
+            "CREATE TABLE places (name text); \
+             INSERT INTO places VALUES ('Berlin'), ('banana'), (NULL), ('Paris')",
+        )
+        .expect("create table");
+        // France and Paris share a 0.80 feature, France and Berlin a 0.10 one,
+        // and France and banana none.
+        let ordered = Spi::get_one::<String>(
+            "SELECT string_agg(coalesce(name, 'null'), ',') \
+             FROM (SELECT name FROM places ORDER BY name <~> 'France') p",
+        );
+        assert_eq!(ordered, Ok(Some("Paris,Berlin,banana,null".into())));
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "SELECT bool_and(similar_to(name, 'France') IS NOT DISTINCT FROM many) FROM \
+                 (SELECT unnest(array_agg(name)) AS name, \
+                         unnest(similar_to_many(array_agg(name), 'France')) AS many \
+                  FROM places) p",
+            ),
+            Ok(Some(true))
+        );
+    }
+
+    #[pg_test]
+    fn test_null_inputs_do_not_fail_the_query() {
+        register("nulls");
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "SELECT similar_to(NULL, 'France') IS NULL AND implies('France', NULL) IS NULL",
+            ),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT string_agg(entity || '>' || target, ',') \
+                 FROM describe_many(ARRAY[NULL, 'France']) d \
+                 WHERE NOT EXISTS (SELECT FROM describe(NULL))",
+            ),
+            Ok(Some("France>Paris".into()))
+        );
+        // array_agg() over no rows is NULL.
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "SELECT similar_to_many(NULL, 'France') IS NULL \
+                    AND similar_to_many(ARRAY['Paris'], NULL) IS NULL \
+                    AND NOT EXISTS (SELECT FROM walk(NULL)) \
+                    AND NOT EXISTS (SELECT FROM nearest_to(NULL, 0)) \
+                    AND NOT EXISTS (SELECT FROM describe_many(NULL))",
+            ),
+            Ok(Some(true))
+        );
+    }
+
+    /// What another session does to the registry has to reach this one, which
+    /// already has the model loaded.
+    #[pg_test(error = "model not found: shared")]
+    fn test_registry_changes_reach_a_loaded_model() {
+        register("shared");
+        let count = "SELECT count(*) FROM describe('Paris', threshold => 0.01)";
+        assert_eq!(Spi::get_one::<i64>(count), Ok(Some(0)));
+
+        let other = write_vindex("replacement");
+        // Paris scores nothing on feature 1; give it 0.70 on Berlin's.
+        let gates = other.join("gate_vectors.bin");
+        let mut bytes = std::fs::read(&gates).expect("read");
+        bytes[(6 + 1) * 4..(6 + 2) * 4].copy_from_slice(&0.7f32.to_le_bytes());
+        std::fs::write(&gates, bytes).expect("write");
+        Spi::run(&format!(
+            "UPDATE infer.models SET vindex_path = '{}'",
+            other.display()
+        ))
+        .expect("update");
+        assert_eq!(Spi::get_one::<i64>(count), Ok(Some(1)));
+
+        Spi::run("DELETE FROM infer.models").expect("delete");
+        Spi::run(count).expect("raises");
+    }
+
+    #[pg_test]
+    fn test_tokenizer_padding_is_ignored() {
+        let dir = write_vindex("padded");
+        let path = dir.join("tokenizer.json");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let mut json: serde_json::Value = serde_json::from_str(&text).expect("parse");
+        json["padding"] = serde_json::json!({
+            "strategy": {"Fixed": 64}, "direction": "Right", "pad_to_multiple_of": null,
+            "pad_id": 3, "pad_type_id": 0, "pad_token": "banana",
+        });
+        std::fs::write(path, json.to_string()).expect("write");
+        Spi::run("SELECT infer_create_model('padded', 'padded')").expect("register");
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT target || round(gate_score::numeric, 2) \
+                 FROM describe('France', 'padded') LIMIT 1",
+            ),
+            Ok(Some("Paris0.90".into()))
+        );
+    }
+
+    #[pg_test(error = "infer() needs a remote or grid model; register one with \
+             infer_create_model_remote() or infer_create_model_grid()")]
+    fn test_infer_refuses_a_local_model() {
+        register("noinfer");
+        Spi::run("SELECT * FROM infer('France')").expect("raises");
+    }
+
+    /// Register a damaged copy of the tiny model.
+    fn register_damaged(name: &str, damage: impl Fn(&Path)) {
+        let dir = write_vindex(name);
+        damage(&dir);
+        Spi::run(&format!("SELECT infer_create_model('{name}', '{name}')")).expect("raises");
+    }
+
+    // An allocation this size used to abort the backend, and with it the server.
+    #[pg_test(
+        error = "INFER vindex error: parse error: index.json: num_layers is 1000000000000, \
+                 expected 1..=4096"
+    )]
+    fn test_absurd_layer_count_is_an_error() {
+        register_damaged("huge", |dir| {
+            let path = dir.join("index.json");
+            let text = std::fs::read_to_string(&path).expect("read");
+            let text = text.replace("\"num_layers\":2", "\"num_layers\":1000000000000");
+            std::fs::write(path, text).expect("write");
+        });
+    }
+
+    #[pg_test(
+        error = "INFER vindex error: parse error: gate_vectors.bin is 80 bytes but layer 1 ends \
+                 at 144; the file is truncated or index.json does not belong to it"
+    )]
+    fn test_truncated_gates_are_an_error() {
+        register_damaged("short", |dir| {
+            let path = dir.join("gate_vectors.bin");
+            let bytes = std::fs::read(&path).expect("read");
+            std::fs::write(path, &bytes[..80]).expect("write");
+        });
+    }
+
+    #[pg_test]
+    fn test_registration_needs_a_grant() {
+        // Queries stay open to everyone; anything that makes the server read a
+        // path or open a connection does not.
+        let owner_only = Spi::get_one::<i64>(
+            "SELECT count(*) FROM pg_proc p \
+             JOIN pg_depend d ON d.objid = p.oid AND d.deptype = 'e' \
+             JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'pg_infer' \
+             WHERE (p.proname LIKE 'infer_create%' OR p.proname LIKE 'infer_drop%') \
+               AND NOT has_function_privilege('public', p.oid, 'EXECUTE')",
+        );
+        assert_eq!(owner_only, Ok(Some(5)));
+    }
 
     #[pg_test]
     fn test_extension_loads() {
@@ -146,7 +428,7 @@ mod tests {
         assert_eq!(data_dir, Some("infer".to_string()));
 
         let gate_thresh = Spi::get_one::<String>("SHOW infer.gate_threshold").expect("SHOW failed");
-        assert_eq!(gate_thresh, Some("5".to_string()));
+        assert_eq!(gate_thresh, Some("0".to_string()));
     }
 
     #[pg_test]
@@ -323,25 +605,6 @@ mod tests {
     }
 
     #[pg_test]
-    fn test_access_method_exists() {
-        Spi::run("CREATE EXTENSION IF NOT EXISTS pg_infer").expect("CREATE EXTENSION failed");
-        let exists =
-            Spi::get_one::<bool>("SELECT EXISTS(SELECT 1 FROM pg_am WHERE amname = 'infer')")
-                .expect("query failed");
-        assert_eq!(exists, Some(true));
-    }
-
-    #[pg_test]
-    fn test_operator_class_exists() {
-        Spi::run("CREATE EXTENSION IF NOT EXISTS pg_infer").expect("CREATE EXTENSION failed");
-        let exists = Spi::get_one::<bool>(
-            "SELECT EXISTS(SELECT 1 FROM pg_opclass WHERE opcname = 'infer_text_ops')",
-        )
-        .expect("query failed");
-        assert_eq!(exists, Some(true));
-    }
-
-    #[pg_test]
     fn test_similarity_operator_exists() {
         Spi::run("CREATE EXTENSION IF NOT EXISTS pg_infer").expect("CREATE EXTENSION failed");
         let exists =
@@ -357,27 +620,5 @@ mod tests {
             Spi::get_one::<bool>("SELECT EXISTS(SELECT 1 FROM pg_operator WHERE oprname = '@>')")
                 .expect("query failed");
         assert_eq!(exists, Some(true));
-    }
-
-    #[pg_test]
-    fn test_create_index_using_infer_syntax() {
-        Spi::run("CREATE EXTENSION IF NOT EXISTS pg_infer").expect("CREATE EXTENSION failed");
-        Spi::run("CREATE TABLE test_docs (id int, title text)").expect("CREATE TABLE");
-        // Verify the parser accepts "USING infer" syntax by confirming:
-        // 1. The AM exists (parser can resolve the name)
-        let am_ok =
-            Spi::get_one::<bool>("SELECT EXISTS(SELECT 1 FROM pg_am WHERE amname = 'infer')")
-                .expect("query failed");
-        assert_eq!(am_ok, Some(true));
-        // 2. The default opclass is registered for the AM
-        let opc_ok = Spi::get_one::<bool>(
-            "SELECT EXISTS(SELECT 1 FROM pg_opclass WHERE opcname = 'infer_text_ops')",
-        )
-        .expect("query failed");
-        assert_eq!(opc_ok, Some(true));
-        // Note: Actually creating the index would require a model registered
-        // in infer.models.  The ambuild callback errors with ModelNotFound,
-        // but pgrx's error mechanism (longjmp) cannot be caught by
-        // std::panic::catch_unwind, so we don't attempt it here.
     }
 }

@@ -6,8 +6,7 @@
 //!   load time so the first query doesn't stall on page faults.
 //! - `mmap_demand_paged`: MADV_RANDOM — for large sparse files (gate vectors,
 //!   feature payloads). Pages fault in only when accessed, keeping RSS low at
-//!   load time. Gate KNN touches all pages during a linear scan but only a
-//!   logarithmic subset when HNSW is active.
+//!   load time.
 
 /// Create an mmap with SEQUENTIAL + WILLNEED hints — prefaults all pages.
 ///
@@ -63,4 +62,17 @@ pub fn advise_sequential(mmap: &memmap2::Mmap) {
             libc::madvise(ptr, len, libc::MADV_WILLNEED);
         }
     }
+}
+
+/// Create `path` as a new file, leaving any existing one intact for processes
+/// that have it mapped.
+///
+/// `File::create` truncates in place, and touching a mapped page past the new
+/// end of a file is a SIGBUS.  Unlinking first gives the writer a fresh inode.
+pub fn create_replacing(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::File::create(path)
 }

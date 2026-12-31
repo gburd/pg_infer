@@ -52,17 +52,15 @@ pg_infer ${VERSION} is now available.
 pg_infer is a PostgreSQL extension that exposes what a transformer language
 model "knows" -- its feature activations, learned associations and semantic
 relationships -- as SQL-queryable relations, without running inference. It is
-built on pgrx 0.17 for PostgreSQL 18. It is EXPERIMENTAL: the SQL API and the
+built with pgrx for PostgreSQL 18 and 19. It is EXPERIMENTAL: the SQL API and the
 vindex format may change between releases.
 
 Changes in ${VERSION}:
 
 ${CHANGES}
 
-pg_infer is not on PGXN. Build it from source with cargo pgrx (pgrx 0.17;
-needs OpenSSL and OpenBLAS):
-  git clone ${REPO_WEB}.git
-  cd pg_infer && cargo pgrx install --pg-config /path/to/pg_config
+Source is on PGXN (https://pgxn.org/dist/pg_infer/); binaries for x86_64
+Linux are at https://github.com/gburd/pg_infer/releases.
 
 Documentation is in the repository.
 EOF

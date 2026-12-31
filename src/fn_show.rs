@@ -99,7 +99,7 @@ fn infer_show_features(
 > {
     let model_name = registry::resolve_model_name(model)?;
     let layer_idx = layer as usize;
-    let limit = top.unwrap_or(50) as usize;
+    let limit = helpers::row_limit(top, 50)?;
     let filter_lower = filter.map(|f| f.to_lowercase());
     let min_c = min_score.unwrap_or(0.0) as f32;
 

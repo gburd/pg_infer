@@ -102,28 +102,15 @@ impl VectorIndex {
 
     /// Copy a layer's gate vectors from mmap to heap (for mutation).
     fn promote_layer_to_heap(&mut self, layer: usize) {
-        if let Some(ref mmap) = self.gate_mmap_bytes {
-            if let Some(slice) = self.gate_mmap_slices.get(layer) {
-                if slice.num_features > 0 {
-                    let bpf = crate::config::dtype::bytes_per_float(self.gate_mmap_dtype);
-                    let byte_offset = slice.float_offset * bpf;
-                    let byte_count = slice.num_features * self.hidden_size * bpf;
-                    let byte_end = byte_offset + byte_count;
-                    if byte_end <= mmap.len() {
-                        let raw = &mmap[byte_offset..byte_end];
-                        let floats = crate::config::dtype::decode_floats(raw, self.gate_mmap_dtype);
-                        let matrix = ndarray::Array2::from_shape_vec(
-                            (slice.num_features, self.hidden_size),
-                            floats,
-                        )
-                        .unwrap();
-                        while self.gate_vectors.len() <= layer {
-                            self.gate_vectors.push(None);
-                        }
-                        self.gate_vectors[layer] = Some(matrix);
-                    }
-                }
+        let Some(gate) = self.resolve_gate(layer) else {
+            return;
+        };
+        let shape = (gate.num_features, self.hidden_size);
+        if let Ok(matrix) = ndarray::Array2::from_shape_vec(shape, gate.data) {
+            if self.gate_vectors.len() <= layer {
+                self.gate_vectors.resize(layer + 1, None);
             }
+            self.gate_vectors[layer] = Some(matrix);
         }
     }
 
@@ -242,18 +229,25 @@ impl VectorIndex {
 
     /// Write down_meta to disk as binary format (down_meta.bin).
     /// JSONL is no longer written — use `infer dump-meta` for human-readable output.
-    /// Loading still falls back to JSONL for v1 compat if binary is absent.
     pub fn save_down_meta(&self, dir: &Path) -> Result<usize, VindexError> {
-        let max_top_k = self
-            .down_meta
+        // feature_meta() also reads mapped metadata, which `self.down_meta`
+        // does not hold.
+        let metas: Vec<Option<Vec<Option<FeatureMeta>>>> = (0..self.num_layers)
+            .map(|layer| {
+                let n = self.num_features(layer);
+                (n > 0).then(|| (0..n).map(|f| self.feature_meta(layer, f)).collect())
+            })
+            .collect();
+        let max_top_k = metas
             .iter()
-            .filter_map(|l| l.as_ref())
-            .flat_map(|metas| metas.iter().filter_map(|m| m.as_ref()))
+            .flatten()
+            .flatten()
+            .flatten()
             .map(|m| m.top_k.len())
             .max()
             .unwrap_or(10);
 
-        crate::format::down_meta::write_binary(dir, &self.down_meta, max_top_k)
+        crate::format::down_meta::write_binary(dir, &metas, max_top_k)
     }
 
     /// Write gate_vectors.bin back to disk and return updated layer info.
@@ -271,43 +265,8 @@ impl VectorIndex {
         let mut offset: u64 = 0;
 
         for layer in 0..self.num_layers {
-            // Try heap first (may have promoted layers), then mmap
-            let data: Option<Vec<f32>> = if let Some(Some(ref matrix)) =
-                self.gate_vectors.get(layer)
-            {
-                Some(
-                    matrix
-                        .as_slice()
-                        .ok_or_else(|| VindexError::Parse("gate vectors not contiguous".into()))?
-                        .to_vec(),
-                )
-            } else if let Some(ref mmap) = self.gate_mmap_bytes {
-                if let Some(slice) = self.gate_mmap_slices.get(layer) {
-                    if slice.num_features > 0 {
-                        let bpf = crate::config::dtype::bytes_per_float(self.gate_mmap_dtype);
-                        let byte_offset = slice.float_offset * bpf;
-                        let byte_count = slice.num_features * self.hidden_size * bpf;
-                        let byte_end = byte_offset + byte_count;
-                        if byte_end <= mmap.len() {
-                            Some(crate::config::dtype::decode_floats(
-                                &mmap[byte_offset..byte_end],
-                                self.gate_mmap_dtype,
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if let Some(ref data) = data {
-                let num_features = data.len() / self.hidden_size;
+            if let Some(gate) = self.resolve_gate(layer) {
+                let data = &gate.data;
                 let bytes: &[u8] = unsafe {
                     std::slice::from_raw_parts(
                         data.as_ptr() as *const u8,
@@ -319,7 +278,7 @@ impl VectorIndex {
                 let length = bytes.len() as u64;
                 layer_infos.push(crate::config::VindexLayerInfo {
                     layer,
-                    num_features,
+                    num_features: gate.num_features,
                     offset,
                     length,
                     num_experts: None,
@@ -344,11 +303,13 @@ impl VectorIndex {
         Ok(())
     }
 
-    /// Save the full vindex (gate_vectors.bin + down_meta.jsonl + index.json).
+    /// Save the full vindex (gate_vectors.bin + down_meta.bin + index.json).
     /// Updates the config's layer info to match current state.
     pub fn save_vindex(&self, dir: &Path, config: &mut VindexConfig) -> Result<(), VindexError> {
         let layer_infos = self.save_gate_vectors(dir)?;
         config.layers = layer_infos;
+        // save_gate_vectors() always writes f32.
+        config.dtype = crate::config::dtype::StorageDtype::F32;
         self.save_down_meta(dir)?;
         Self::save_config(config, dir)?;
         Ok(())

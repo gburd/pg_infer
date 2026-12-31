@@ -65,7 +65,7 @@ Every method has a sensible default. New architectures only override what differ
 ```rust
 use infer_models::load_model_dir;
 
-// Auto-detects format: safetensors or GGUF
+// Auto-detects format: safetensors
 let weights = load_model_dir("/path/to/model")?;
 
 // Access tensors
@@ -85,7 +85,6 @@ let freed = weights.drop_ffn_weights();
 | Format | Source | Handling |
 |--------|--------|----------|
 | **Safetensors** | HuggingFace | mmap + dtype conversion (f16/bf16 → f32), prefix stripping |
-| **GGUF** | llama.cpp | Parse + dequantize (Q4_0, Q4_1, Q8_0, F16, BF16 → f32) |
 
 ### HuggingFace Cache Resolution
 
@@ -96,7 +95,7 @@ let freed = weights.drop_ffn_weights();
 | Module | Formats | Purpose |
 |--------|---------|---------|
 | `quant::half` | f16, bf16 | IEEE 754 half-precision encode/decode |
-| `quant::ggml` | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 | GGML block quantization (32-element blocks) |
+| `quant::ggml` | Q4_0, Q4_K, Q6_K | GGML block quantization |
 | `quant::mxfp4` | MXFP4 + e8m0 | Microscaling 4-bit (GPT-OSS/OpenAI packed experts) |
 
 These handle data format encoding/decoding only. Compute operations (GPU matvec, shader dispatch) are in `infer-compute`.
@@ -142,14 +141,13 @@ src/
     generic.rs        Fallback for unknown models
 
   loading/
-    mod.rs            Format routing (safetensors vs GGUF)
+    mod.rs            Format routing (safetensors)
     safetensors.rs    mmap + dtype conversion + HF cache resolution
-    gguf.rs           GGUF parser + dequantization
 
   quant/
     mod.rs            Module declarations
     half.rs           f16/bf16 encode/decode
-    ggml.rs           Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 block quantization
+    ggml.rs           Q4_0/Q4_K/Q6_K block quantization
     mxfp4.rs          MXFP4 + e8m0 scale dequantization
 
 tests/
@@ -167,7 +165,7 @@ examples/
 cargo test -p infer-models
 ```
 
-169 tests (111 unit + 58 integration) covering all 12 architectures: detection, tensor key patterns, MoE expert formats (PerExpert vs PackedMxfp4), MLA compression keys, Gemma 2 softcapping + QK norm offsets, Gemma 3 sliding window + dual RoPE, Gemma 4 per-layer geometry (head_dim, KV heads, partial RoPE, KV sharing, PLE, V-norm, K=V), Qwen attention bias, StarCoder2 bias + LayerNorm + non-gated FFN, DeepSeek shared experts + MLA, Granite scaling multipliers, generic fallback defaults, quantization round-trips (Q4_0, Q8_0), malformed-input rejection across every GGML dequantizer + MXFP4 + truncated GGUF files, and `drop_ffn_weights`.
+Tests cover all 12 architectures: detection, tensor key patterns, MoE expert formats (PerExpert vs PackedMxfp4), MLA compression keys, Gemma 2 softcapping + QK norm offsets, Gemma 3 sliding window + dual RoPE, Gemma 4 per-layer geometry (head_dim, KV heads, partial RoPE, KV sharing, PLE, V-norm, K=V), Qwen attention bias, StarCoder2 bias + LayerNorm + non-gated FFN, DeepSeek shared experts + MLA, Granite scaling multipliers, generic fallback defaults, quantization round-trips (Q4_0, Q8_0), malformed-input rejection across every GGML dequantizer + MXFP4 + truncated GGUF files, and `drop_ffn_weights`.
 
 ## Examples
 
@@ -200,7 +198,7 @@ cargo run -p infer-models --example demo_tensor_keys
 2. **Trait-driven** — every architecture implements `ModelArchitecture`, callers are generic
 3. **Sensible defaults** — new architectures only override what differs from the base
 4. **String components** — no domain-specific enums (component names are `&str`)
-5. **Format-agnostic** — safetensors and GGUF produce the same `ModelWeights`
+5. **One output type** — safetensors and MLX produce the same `ModelWeights`
 6. **Multimodal-aware** — config parsing handles nested `text_config` automatically
 
 ## License
