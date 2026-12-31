@@ -57,6 +57,15 @@ pub fn detect_local_socket() -> Option<String> {
     None
 }
 
+/// Called while waiting for a server; `Err` abandons the request.  On the
+/// backend's main thread this is `pg_interrupt_tick`; other threads must not
+/// touch PostgreSQL state and pass one that does nothing.
+pub type Tick = fn() -> Result<(), ClientError>;
+
+/// Candidates per `similar_to_many()` batch.  Every response of a batch is held
+/// until the last arrives, at roughly 100 kB each.
+const SIMILARITY_BATCH: usize = 256;
+
 /// A remote model backed by a `larql-server` endpoint.
 pub struct RemoteBackend {
     /// Origin URL (for error messages and diagnostics).
@@ -113,23 +122,32 @@ impl RemoteBackend {
         server_model: Option<&str>,
         api_key: Option<&str>,
         timeout: Duration,
+        tick: Tick,
     ) -> Result<Self, PgInferError> {
         let client = CancellableClient::connect_with_key(server_url, api_key, timeout)
             .map_err(|e| PgInferError::Remote(format!("connect {server_url}: {e}")))?;
+        let failed = |what: &str, e| match map_err(e) {
+            PgInferError::Remote(e) => PgInferError::Remote(format!("{what} {server_url}: {e}")),
+            other => other,
+        };
 
-        // The grid poller connects from its own thread, where PostgreSQL's
-        // interrupt flag must not be read, so these requests do not poll it.
         let cancel = CancelToken::new();
         let listing = client
-            .get_json::<infer_client::ModelsResponse>("/v1/models", &cancel)
-            .map_err(|e| PgInferError::Remote(format!("models {server_url}: {e}")))?;
+            .get_json_with_tick::<infer_client::ModelsResponse, _>("/v1/models", &cancel, tick)
+            .map_err(|e| failed("models", e))?;
         let prefix = listing
             .route_prefix(server_model)
             .map_err(|e| PgInferError::Remote(format!("{server_url}: {e}")))?;
 
         let stats: infer_client::StatsResponse = client
-            .get_json(&format!("{prefix}/stats"), &cancel)
-            .map_err(|e| PgInferError::Remote(format!("stats {server_url}: {e}")))?;
+            .get_json_with_tick(&format!("{prefix}/stats"), &cancel, tick)
+            .map_err(|e| failed("stats", e))?;
+        if stats.layers == 0 || stats.layers > infer_client::MAX_LAYERS {
+            return Err(PgInferError::Remote(format!(
+                "{server_url}: server reports {} layers",
+                stats.layers
+            )));
+        }
 
         let layer_bands = stats.layer_bands.map(|b| LayerBandsCached {
             syntax: (b.syntax[0], b.syntax[1]),
@@ -142,13 +160,19 @@ impl RemoteBackend {
         // without the endpoint, or with a schema we don't recognise,
         // leaves this `None` and every caller keeps its probe path.
         //
-        // Errors are swallowed on purpose. This is an optimisation and a
-        // source of better diagnostics; it must never be the reason a
-        // model fails to register.
-        let capabilities = client
-            .get_json::<infer_client::CapabilitiesResponse>("/v1/capabilities", &cancel)
-            .ok()
-            .filter(infer_client::CapabilitiesResponse::is_schema_understood);
+        // Errors other than a cancel are swallowed on purpose. This is an
+        // optimisation and a source of better diagnostics; it must never be
+        // the reason a model fails to register.
+        let capabilities = match client.get_json_with_tick::<infer_client::CapabilitiesResponse, _>(
+            "/v1/capabilities",
+            &cancel,
+            tick,
+        ) {
+            Err(e @ ClientError::Cancelled) => return Err(map_err(e)),
+            other => other
+                .ok()
+                .filter(infer_client::CapabilitiesResponse::is_schema_understood),
+        };
 
         Ok(Self {
             server_url: server_url.to_string(),
@@ -346,14 +370,21 @@ fn optional_endpoint<T>(r: Result<T, PgInferError>) -> Result<Option<T>, PgInfer
     }
 }
 
-/// The edges of one response.  The server has applied a fixed threshold; the
-/// adaptive one needs the best score, so it is applied here.
+/// The edges of one response.
+///
+/// The server has already applied a fixed threshold, to exact scores.  It sends
+/// them rounded to one decimal, so testing them again would drop edges that
+/// passed.  The adaptive threshold needs the best score and is applied here,
+/// giving each score the benefit of the rounding.
 fn edges_from(resp: infer_client::DescribeResponse, threshold: Option<f32>) -> Vec<Edge> {
-    let threshold =
-        threshold.unwrap_or_else(|| adaptive_threshold(resp.edges.iter().map(|e| e.gate_score)));
+    const ROUNDING: f32 = 0.05;
+    let cutoff = match threshold {
+        Some(_) => f32::NEG_INFINITY,
+        None => adaptive_threshold(resp.edges.iter().map(|e| e.gate_score)) - ROUNDING,
+    };
     resp.edges
         .into_iter()
-        .filter(|e| e.gate_score >= threshold)
+        .filter(|e| e.gate_score >= cutoff)
         .map(|e| Edge {
             relation: e.relation,
             target: e.target,
@@ -363,7 +394,7 @@ fn edges_from(resp: infer_client::DescribeResponse, threshold: Option<f32>) -> V
         .collect()
 }
 
-fn map_err(e: ClientError) -> PgInferError {
+pub(super) fn map_err(e: ClientError) -> PgInferError {
     match e {
         ClientError::Cancelled => {
             // PG's InterruptPending was observed; turn that into a
@@ -600,40 +631,28 @@ impl Backend for RemoteBackend {
         candidates: &[String],
         query: &str,
     ) -> Result<Vec<f64>, PgInferError> {
-        // Fire one walk for the query + N walks for candidates, all
-        // concurrent in a single runtime round trip.
         let top_k = 50_usize;
-        let mut items = Vec::with_capacity(candidates.len() + 1);
-        items.push(BatchItem {
-            url: self.walk_path(query, top_k),
-            method: Method::Get,
-            body: None,
-        });
-        for cand in candidates {
-            items.push(BatchItem {
-                url: self.walk_path(cand, top_k),
-                method: Method::Get,
-                body: None,
-            });
-        }
-        let cancel = self.cancel_for_current_call();
-        let results: Vec<Result<infer_client::WalkResponse, _>> = self
-            .client
-            .batch_with_tick(items, &cancel, crate::interrupt::pg_interrupt_tick)
-            .map_err(map_err)?;
-
-        let mut iter = results.into_iter();
-        let query_resp = iter
-            .next()
-            .ok_or_else(|| PgInferError::Remote("batch missing query result".into()))?
-            .map_err(map_err)?;
-
+        let query: infer_client::WalkResponse = self.get_json(&self.walk_path(query, top_k))?;
         let mut scores = Vec::with_capacity(candidates.len());
-        for r in iter {
-            // A made-up score would rank the failed row as if it had been
-            // compared, so one failure fails the call.
-            let walk = r.map_err(map_err)?;
-            scores.push(overlap_max(&walk.hits, &query_resp.hits));
+        for chunk in candidates.chunks(SIMILARITY_BATCH) {
+            let items = chunk
+                .iter()
+                .map(|candidate| BatchItem {
+                    url: self.walk_path(candidate, top_k),
+                    method: Method::Get,
+                    body: None,
+                })
+                .collect();
+            let cancel = self.cancel_for_current_call();
+            let walks: Vec<Result<infer_client::WalkResponse, _>> = self
+                .client
+                .batch_with_tick(items, &cancel, crate::interrupt::pg_interrupt_tick)
+                .map_err(map_err)?;
+            for walk in walks {
+                // A made-up score would rank the failed row as if it had been
+                // compared, so one failure fails the call.
+                scores.push(overlap_max(&walk.map_err(map_err)?.hits, &query.hits));
+            }
         }
         Ok(scores)
     }
@@ -821,6 +840,24 @@ fn urlencoding(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_scores_are_not_filtered_twice() {
+        let edges = |scores: &[f32], threshold| {
+            let edges: Vec<_> = scores
+                .iter()
+                .map(|s| serde_json::json!({"target": "t", "gate_score": s, "layer": 1}))
+                .collect();
+            let resp = serde_json::from_value(serde_json::json!({"entity": "e", "edges": edges}));
+            edges_from(resp.expect("parses"), threshold).len()
+        };
+        // 0.34 passes a threshold of 0.32 on the server and arrives as 0.3.
+        assert_eq!(edges(&[0.3], Some(0.32)), 1);
+        // A small model: 0.04 arrives as 0.0 and is above a tenth of 0.1.
+        assert_eq!(edges(&[0.1, 0.0], None), 2);
+        // A large one still loses its weak edges.
+        assert_eq!(edges(&[40.0, 5.0, 3.0], None), 2);
+    }
 
     #[test]
     fn urlencoding_basic() {

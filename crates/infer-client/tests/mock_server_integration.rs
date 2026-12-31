@@ -472,3 +472,15 @@ fn a_model_is_found_by_id_or_alias() {
         .route_prefix(None)
         .is_err());
 }
+
+/// Reading it would allocate one entry per claimed layer.
+#[test]
+fn an_absurd_layer_span_is_an_error() {
+    let span = |max: u64| {
+        serde_json::from_value::<RelationsResponse>(serde_json::json!({
+            "relations": [{"name": "r", "count": 1, "min_layer": 0, "max_layer": max}]
+        }))
+    };
+    assert!(span(100_000_000_000).is_err());
+    assert_eq!(span(2).expect("parses").relations[0].layers, [0, 1, 2]);
+}

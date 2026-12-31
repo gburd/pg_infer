@@ -74,7 +74,7 @@ INSERT's batch refine pass at install time.
 Refining is per-layer (facts at different layers can't interfere
 through the FFN math). Decoy residuals are layer-scoped — the caller is
 responsible for capturing them at the correct depth, which is exactly
-what `infer_inference::capture_decoy_residuals` does. Validated against
+what `larql_inference::capture_decoy_residuals` does. Validated against
 synthetic constellations by the unit tests in `patch/refine.rs`; the
 end-to-end Gemma 3 4B reproduction lives in
 `infer-lql/examples/refine_demo.rs`.
@@ -99,7 +99,7 @@ weights are resident at a time. The rest stays on disk until touched.
 ## Features
 
 - **Extract** from safetensors or MLX models (streaming — no full model load)
-- **Gate KNN** via BLAS matmul, Q4 matvec (CPU/Metal/CUDA), or HNSW approximate search
+- **Gate KNN** via BLAS matmul, or Q4 matvec (CPU/Metal/CUDA)
 - **Walk** across all layers with down-meta annotation
 - **Readonly base** — base vindex files are never modified after extraction
 - **Patch overlay** — all mutations go through PatchedVindex (INSERT/DELETE/UPDATE)
@@ -134,9 +134,9 @@ infer-vindex/src/
 │   ├── types.rs                FeatureMeta, GateIndex trait, WalkHit, WalkTrace
 │   ├── core.rs                 VectorIndex struct + Clone + constructors (new, new_mmap)
 │   ├── loaders.rs              load_gates, load_down_meta (NDJSON readers)
-│   ├── gate.rs                 Gate KNN dispatch (brute-force, batched, HNSW, Q4)
+│   ├── gate.rs                 Gate KNN dispatch (brute-force, batched, Q4)
 │   ├── gate_trait.rs           impl GateIndex for VectorIndex
-│   ├── accessors.rs            feature_meta, gate_vector(s), warmup, total_*
+│   ├── accessors.rs            feature_meta, gate_vectors_flat, total_*
 │   ├── walk.rs                 Feature-major down/up vectors, interleaved, Q4
 │   ├── attn.rs                 Attention weight loaders (Q8, Q4_K, Q4)
 │   ├── lm_head.rs              LM-head loaders + KNN (f32 + Q4)
@@ -224,7 +224,7 @@ This is **vanilla** MEMIT — no covariance whitening. Cross-template
 bleed grows with N when keys share a dominant direction (the canonical-
 form template case from exp 8). For production weight edits with C⁻¹
 whitening + per-fact optimised target deltas (the validated v11 200/200
-pipeline), use `infer-inference::forward::memit`.
+pipeline), use `larql-inference::forward::memit`.
 
 | Run | Command |
 |-----|---------|
@@ -329,7 +329,7 @@ contributions. Instead they land in `ple_weights.bin` at **f16**:
 - `layers.N.per_layer_input_gate.weight` + `per_layer_projection.weight`
 
 Load dequantises to f32 at mmap time and inserts into `weights.tensors`.
-`infer_inference::forward::ple::precompute_per_layer_inputs` and
+`larql_inference::forward::ple::precompute_per_layer_inputs` and
 `apply_per_layer_embedding` then work unchanged.
 
 ### E2B caveats worth knowing
@@ -395,7 +395,6 @@ Test coverage (104 tests):
 - Gate walk: BLAS gemv path matches brute-force KNN
 - Walk: multi-layer tracing, metadata annotation
 - LM head KNN: top-K token lookup via matmul_transb
-- HNSW: enable/disable, integration with VectorIndex, valid results
 - Q4 gate: load round-trip, data slice correctness, Q4 vs f32 top-1 match
 - Mutation: set gate vectors, metadata, patch overlay
 - Patching: apply, revert, bake down
@@ -435,15 +434,6 @@ reports go to `target/criterion/`.
 | Llama 3 70B | 28,672 | 8,192 | 98.3ms | 8.2ms | **1.31ms** | **75x** | 63.1ms |
 
 Vindex provides Q4 gate data. Compute crate scores it. Same interface, any backend.
-
-### HNSW vs brute-force (dim=2560)
-
-| Features | Brute | HNSW | Winner |
-|---|---|---|---|
-| 1,024 | 0.18ms | 0.14ms | HNSW |
-| 4,096 | 2.3ms | 1.9ms | HNSW |
-| 10,240 | 2.6ms | 1.7ms | HNSW |
-| 28,672 | 18.8ms | 15.2ms | HNSW |
 
 ### Memory (mmap, 34L × 4096 × 2560)
 
@@ -503,7 +493,6 @@ pinned layers skip PCIe transfers and the gradient steepens.
 ## Status
 
 ```
-Tests:      146 passing (41 clustering + 7 HNSW + 98 main)
 Warnings:   0 (build)
 Formats:    f32, Q8_0, Q4_K, Q6_K, Q4_0
 Models:     Gemma 2/3/4, Llama, Mistral, Mixtral, Qwen, Phi, DeepSeek, Granite, StarCoder2, GPT-OSS, GPT-2

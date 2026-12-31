@@ -774,8 +774,6 @@ impl VectorIndex {
         }
     }
 
-    // warmup() is in gate.rs (it's a gate cache operation)
-
     // ── Q4 gate vectors for fast KNN via infer-compute ──
 
     /// Load Q4_0 gate vectors from gate_vectors_q4.bin.

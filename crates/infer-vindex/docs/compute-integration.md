@@ -54,7 +54,7 @@ Inference time (infer-compute reads from vindex):
 The inference crate assembles `FullPipelineLayer` from vindex data:
 
 ```rust
-// In predict_honest (infer-inference):
+// In predict_honest (larql-inference):
 let [q, k, v, o] = index.attn_q4k_layer_data(layer).unwrap();
 let layer = FullPipelineLayer {
     wq: QuantWeight { data: q.0, scales: None, format: to_format(q.1) },

@@ -13,9 +13,9 @@ use crate::registry;
 /// SELECT * FROM walk('Hello world', top => 5, model => 'qwen05b');
 /// ```
 #[pg_extern(stable, parallel_safe)]
-#[tracing::instrument(skip_all, fields(prompt_len = prompt.len(), top_k = top, model = model.unwrap_or("default")))]
+#[tracing::instrument(skip_all, fields(top_k = top, model = model.unwrap_or("default")))]
 fn walk(
-    prompt: &str,
+    prompt: Option<&str>,
     top: default!(Option<i32>, "NULL"),
     model: default!(Option<&str>, "NULL"),
 ) -> Result<
@@ -30,6 +30,9 @@ fn walk(
     >,
     Box<dyn std::error::Error>,
 > {
+    let Some(prompt) = prompt else {
+        return Ok(TableIterator::new(Vec::new()));
+    };
     let model_name = registry::resolve_model_name(model)?;
     let top_k = helpers::row_limit(top, 20)?;
 
@@ -108,9 +111,9 @@ pub(crate) fn mmap_walk(
 /// SELECT * FROM infer_explain_walk('France', top => 3, model => 'llama8b');
 /// ```
 #[pg_extern(stable, parallel_safe)]
-#[tracing::instrument(skip_all, fields(prompt_len = prompt.len(), top_k = top, model = model.unwrap_or("default")))]
+#[tracing::instrument(skip_all, fields(top_k = top, model = model.unwrap_or("default")))]
 fn infer_explain_walk(
-    prompt: &str,
+    prompt: Option<&str>,
     top: default!(Option<i32>, "NULL"),
     model: default!(Option<&str>, "NULL"),
 ) -> Result<
@@ -127,6 +130,9 @@ fn infer_explain_walk(
     >,
     Box<dyn std::error::Error>,
 > {
+    let Some(prompt) = prompt else {
+        return Ok(TableIterator::new(Vec::new()));
+    };
     let model_name = registry::resolve_model_name(model)?;
     let top_k = helpers::row_limit(top, 5)?;
 

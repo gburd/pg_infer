@@ -14,7 +14,7 @@
 //!
 //! ## Module map
 //!
-//! - `extract`:    build a vindex from `safetensors` / GGUF.
+//! - `extract`:    build a vindex from `safetensors`.
 //! - `format`:     on-disk layout, checksums, HF Hub publish/resolve.
 //! - `index`:      `VectorIndex`, gate KNN, walk, MoE router, residency.
 //! - `patch`:      `PatchedVindex` overlay, `KnnStore`, refine pass.

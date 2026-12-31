@@ -165,7 +165,7 @@ examples/
 cargo test -p infer-models
 ```
 
-169 tests (111 unit + 58 integration) covering all 12 architectures: detection, tensor key patterns, MoE expert formats (PerExpert vs PackedMxfp4), MLA compression keys, Gemma 2 softcapping + QK norm offsets, Gemma 3 sliding window + dual RoPE, Gemma 4 per-layer geometry (head_dim, KV heads, partial RoPE, KV sharing, PLE, V-norm, K=V), Qwen attention bias, StarCoder2 bias + LayerNorm + non-gated FFN, DeepSeek shared experts + MLA, Granite scaling multipliers, generic fallback defaults, quantization round-trips (Q4_0, Q8_0), malformed-input rejection across every GGML dequantizer + MXFP4 + truncated GGUF files, and `drop_ffn_weights`.
+Tests cover all 12 architectures: detection, tensor key patterns, MoE expert formats (PerExpert vs PackedMxfp4), MLA compression keys, Gemma 2 softcapping + QK norm offsets, Gemma 3 sliding window + dual RoPE, Gemma 4 per-layer geometry (head_dim, KV heads, partial RoPE, KV sharing, PLE, V-norm, K=V), Qwen attention bias, StarCoder2 bias + LayerNorm + non-gated FFN, DeepSeek shared experts + MLA, Granite scaling multipliers, generic fallback defaults, quantization round-trips (Q4_0, Q8_0), malformed-input rejection across every GGML dequantizer + MXFP4 + truncated GGUF files, and `drop_ffn_weights`.
 
 ## Examples
 
@@ -198,7 +198,7 @@ cargo run -p infer-models --example demo_tensor_keys
 2. **Trait-driven** — every architecture implements `ModelArchitecture`, callers are generic
 3. **Sensible defaults** — new architectures only override what differs from the base
 4. **String components** — no domain-specific enums (component names are `&str`)
-5. **Format-agnostic** — safetensors and GGUF produce the same `ModelWeights`
+5. **One output type** — safetensors and MLX produce the same `ModelWeights`
 6. **Multimodal-aware** — config parsing handles nested `text_config` automatically
 
 ## License

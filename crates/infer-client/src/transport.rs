@@ -53,8 +53,7 @@ use tokio::runtime::Builder;
 #[cfg(unix)]
 use tower_service::Service;
 
-/// Maximum request body size the client will build.  64 MiB matches
-/// larql-server's `REQUEST_BODY_LIMIT_BYTES`.
+/// Largest response body the client accepts.
 const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Requests of one batch in flight at a time.  Matches the idle pool, so a
@@ -715,6 +714,10 @@ fn build_transport(
     }
 }
 
+fn body_too_large() -> ClientError {
+    ClientError::Transport(format!("response body exceeds {MAX_BODY_BYTES} bytes"))
+}
+
 async fn execute_http(
     client: &ReqwestClient,
     base: &str,
@@ -735,23 +738,22 @@ async fn execute_http(
     };
 
     let fut = async move {
-        let resp = builder.send().await?;
+        let mut resp = builder.send().await?;
         let status = resp.status();
-        let bytes = resp.bytes().await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if bytes.len() + chunk.len() > MAX_BODY_BYTES {
+                return Err(body_too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if !status.is_success() {
             return Err(ClientError::Server {
                 status: status.as_u16(),
                 body: String::from_utf8_lossy(&bytes).into_owned(),
             });
         }
-        if bytes.len() > MAX_BODY_BYTES {
-            return Err(ClientError::Transport(format!(
-                "response body too large: {} > {}",
-                bytes.len(),
-                MAX_BODY_BYTES
-            )));
-        }
-        Ok::<Vec<u8>, ClientError>(bytes.to_vec())
+        Ok::<Vec<u8>, ClientError>(bytes)
     };
 
     tokio::select! {
@@ -807,24 +809,19 @@ async fn execute_uds(
             .await
             .map_err(|e| ClientError::Transport(format!("uds request: {e}")))?;
         let status = resp.status();
-        let collected = resp
-            .into_body()
+        let collected = http_body_util::Limited::new(resp.into_body(), MAX_BODY_BYTES)
             .collect()
             .await
-            .map_err(|e| ClientError::Transport(format!("uds body: {e}")))?;
+            .map_err(|e| match e.downcast::<http_body_util::LengthLimitError>() {
+                Ok(_) => body_too_large(),
+                Err(e) => ClientError::Transport(format!("uds body: {e}")),
+            })?;
         let bytes = collected.to_bytes();
         if !status.is_success() {
             return Err(ClientError::Server {
                 status: status.as_u16(),
                 body: String::from_utf8_lossy(&bytes).into_owned(),
             });
-        }
-        if bytes.len() > MAX_BODY_BYTES {
-            return Err(ClientError::Transport(format!(
-                "response body too large: {} > {}",
-                bytes.len(),
-                MAX_BODY_BYTES
-            )));
         }
         Ok::<Vec<u8>, ClientError>(bytes.to_vec())
     };

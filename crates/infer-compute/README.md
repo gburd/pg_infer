@@ -112,7 +112,7 @@ Demo:  `cargo run --release -p infer-compute --example demo_ridge_solve`
 > The MEMIT-flavoured wrapper (`memit_solve` returning `MemitSolveResult`
 > with per-fact reconstruction quality) lives in `infer-vindex` next to
 > `MemitStore`. The production weight-edit pipeline with covariance
-> whitening is in `infer-inference/forward/memit.rs`.
+> whitening is in `larql-inference/forward/memit.rs`.
 
 ## Architecture
 

@@ -284,6 +284,63 @@ mod tests {
             ),
             Ok(Some("France>Paris".into()))
         );
+        // array_agg() over no rows is NULL.
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "SELECT similar_to_many(NULL, 'France') IS NULL \
+                    AND similar_to_many(ARRAY['Paris'], NULL) IS NULL \
+                    AND NOT EXISTS (SELECT FROM walk(NULL)) \
+                    AND NOT EXISTS (SELECT FROM nearest_to(NULL, 0)) \
+                    AND NOT EXISTS (SELECT FROM describe_many(NULL))",
+            ),
+            Ok(Some(true))
+        );
+    }
+
+    /// What another session does to the registry has to reach this one, which
+    /// already has the model loaded.
+    #[pg_test(error = "model not found: shared")]
+    fn test_registry_changes_reach_a_loaded_model() {
+        register("shared");
+        let count = "SELECT count(*) FROM describe('Paris', threshold => 0.01)";
+        assert_eq!(Spi::get_one::<i64>(count), Ok(Some(0)));
+
+        let other = write_vindex("replacement");
+        // Paris scores nothing on feature 1; give it 0.70 on Berlin's.
+        let gates = other.join("gate_vectors.bin");
+        let mut bytes = std::fs::read(&gates).expect("read");
+        bytes[(6 + 1) * 4..(6 + 2) * 4].copy_from_slice(&0.7f32.to_le_bytes());
+        std::fs::write(&gates, bytes).expect("write");
+        Spi::run(&format!(
+            "UPDATE infer.models SET vindex_path = '{}'",
+            other.display()
+        ))
+        .expect("update");
+        assert_eq!(Spi::get_one::<i64>(count), Ok(Some(1)));
+
+        Spi::run("DELETE FROM infer.models").expect("delete");
+        Spi::run(count).expect("raises");
+    }
+
+    #[pg_test]
+    fn test_tokenizer_padding_is_ignored() {
+        let dir = write_vindex("padded");
+        let path = dir.join("tokenizer.json");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let mut json: serde_json::Value = serde_json::from_str(&text).expect("parse");
+        json["padding"] = serde_json::json!({
+            "strategy": {"Fixed": 64}, "direction": "Right", "pad_to_multiple_of": null,
+            "pad_id": 3, "pad_type_id": 0, "pad_token": "banana",
+        });
+        std::fs::write(path, json.to_string()).expect("write");
+        Spi::run("SELECT infer_create_model('padded', 'padded')").expect("register");
+        assert_eq!(
+            Spi::get_one::<String>(
+                "SELECT target || round(gate_score::numeric, 2) \
+                 FROM describe('France', 'padded') LIMIT 1",
+            ),
+            Ok(Some("Paris0.90".into()))
+        );
     }
 
     #[pg_test(error = "infer() needs a remote or grid model; register one with \
@@ -330,14 +387,14 @@ mod tests {
     fn test_registration_needs_a_grant() {
         // Queries stay open to everyone; anything that makes the server read a
         // path or open a connection does not.
-        let open = Spi::get_one::<String>(
-            "SELECT string_agg(p.proname, ',' ORDER BY p.proname) FROM pg_proc p \
+        let owner_only = Spi::get_one::<i64>(
+            "SELECT count(*) FROM pg_proc p \
              JOIN pg_depend d ON d.objid = p.oid AND d.deptype = 'e' \
              JOIN pg_extension e ON e.oid = d.refobjid AND e.extname = 'pg_infer' \
              WHERE (p.proname LIKE 'infer_create%' OR p.proname LIKE 'infer_drop%') \
-               AND has_function_privilege('public', p.oid, 'EXECUTE')",
+               AND NOT has_function_privilege('public', p.oid, 'EXECUTE')",
         );
-        assert_eq!(open, Ok(None));
+        assert_eq!(owner_only, Ok(Some(5)));
     }
 
     #[pg_test]

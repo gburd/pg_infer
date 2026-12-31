@@ -2,14 +2,12 @@
 
 ## Overview
 
-`infer-models` loads model weights from safetensors and GGUF formats into a canonical `ModelWeights` struct. All format-specific concerns (dtype conversion, prefix stripping, GGUF dequantization, HuggingFace cache resolution) are handled here.
 
 ## Entry Points
 
 ```
 load_model_dir(path)     → auto-detect format, load ModelWeights
   ├── safetensors/       → safetensors::load_model_dir
-  ├── *.gguf             → gguf::load_gguf
   └── error              → ModelError::NotADirectory
 
 resolve_model_path(name) → resolve HF cache path to model directory
@@ -94,67 +92,6 @@ Each architecture specifies prefixes to strip via `key_prefixes_to_strip()`:
 
 Stripping is tried in order; first match wins.
 
-## GGUF Pipeline
-
-### 1. Parse Header
-
-```
-Read magic (0x46554747 = "GGUF")
-Read version (3)
-Read tensor_count, metadata_count
-  ↓
-Parse metadata key-value pairs:
-  general.architecture → model_type
-  *.block_count → num_layers
-  *.embedding_length → hidden_size
-  *.feed_forward_length → intermediate_size
-  ... (all config fields)
-```
-
-### 2. Build Config
-
-GGUF metadata keys map to config.json fields:
-
-| GGUF key | ModelConfig field |
-|----------|-----------------|
-| `{arch}.block_count` | `num_layers` |
-| `{arch}.embedding_length` | `hidden_size` |
-| `{arch}.feed_forward_length` | `intermediate_size` |
-| `{arch}.attention.head_count` | `num_q_heads` |
-| `{arch}.attention.head_count_kv` | `num_kv_heads` |
-| `{arch}.rope.freq_base` | `rope_base` |
-
-### 3. Load Tensors
-
-```
-For each tensor descriptor:
-  Read name, shape, dtype, offset
-  Seek to data offset
-  ↓
-  Match dtype:
-    F32 → read directly
-    F16 → quant::half::decode_f16
-    BF16 → quant::half::decode_bf16
-    Q4_0 → quant::ggml::dequantize (block decode)
-    Q4_1 → quant::ggml::dequantize
-    Q8_0 → quant::ggml::dequantize
-    other → ModelError::UnsupportedDtype
-  ↓
-  Strip GGUF key prefix ("blk.N." → "layers.N.")
-  Reshape + insert into tensors
-```
-
-### 4. Key Translation
-
-GGUF uses different key patterns than safetensors:
-
-| GGUF key | Safetensors equivalent |
-|----------|----------------------|
-| `blk.0.attn_q.weight` | `layers.0.self_attn.q_proj.weight` |
-| `blk.0.ffn_gate.weight` | `layers.0.mlp.gate_proj.weight` |
-| `token_embd.weight` | `embed_tokens.weight` |
-| `output_norm.weight` | `norm.weight` |
-
 ## ModelWeights Struct
 
 ```rust
@@ -180,7 +117,6 @@ pub struct ModelWeights {
 
 Removes FFN tensors from memory for walk-only mode. Matches patterns:
 - `gate_proj`, `up_proj`, `down_proj` (dense models)
-- `ffn_gate`, `ffn_up`, `ffn_down` (GGUF key format)
 - `mlp.experts`, `block_sparse_moe.experts` (MoE per-expert)
 - `packed_gate_up_blocks`, `packed_down_blocks` (GPT-OSS MXFP4)
 

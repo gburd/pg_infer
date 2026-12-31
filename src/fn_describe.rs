@@ -184,9 +184,9 @@ pub(crate) fn mmap_describe(
 /// SELECT * FROM describe_layers('Einstein', model => 'llama3_8b', threshold => 0.01);
 /// ```
 #[pg_extern(stable, parallel_safe)]
-#[tracing::instrument(skip_all, fields(entity = entity, model = model.unwrap_or("default")))]
+#[tracing::instrument(skip_all, fields(model = model.unwrap_or("default")))]
 fn describe_layers(
-    entity: &str,
+    entity: Option<&str>,
     model: default!(Option<&str>, "NULL"),
     threshold: default!(Option<f64>, "NULL"),
 ) -> Result<
@@ -202,6 +202,9 @@ fn describe_layers(
     >,
     Box<dyn std::error::Error>,
 > {
+    let Some(entity) = entity else {
+        return Ok(TableIterator::new(Vec::new()));
+    };
     let model_name = registry::resolve_model_name(model)?;
 
     let rows = registry::with_backend(&model_name, |backend| {
@@ -345,9 +348,9 @@ fn resolve_threshold(explicit: Option<f64>, hits: &[(usize, usize, f32)]) -> f32
 /// in-process and there is no round trip to amortise. The gain is on
 /// remote and grid backends.
 #[pg_extern(stable, parallel_safe)]
-#[tracing::instrument(skip_all, fields(n = entities.len(), model = model.unwrap_or("default")))]
+#[tracing::instrument(skip_all, fields(model = model.unwrap_or("default")))]
 fn describe_many(
-    entities: Vec<Option<String>>,
+    entities: Option<Vec<Option<String>>>,
     model: default!(Option<&str>, "NULL"),
     threshold: default!(Option<f64>, "NULL"),
 ) -> Result<
@@ -363,7 +366,7 @@ fn describe_many(
     >,
     Box<dyn std::error::Error>,
 > {
-    let entities: Vec<String> = entities.into_iter().flatten().collect();
+    let entities: Vec<String> = entities.into_iter().flatten().flatten().collect();
     if entities.is_empty() {
         return Ok(TableIterator::new(Vec::new()));
     }

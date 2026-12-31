@@ -9,7 +9,6 @@ This crate is not compute-bound — it describes models and loads weights. Perfo
 | Gemma 3 4B | safetensors | 2 | ~270 | ~2s | ~16.6GB | f16 → f32 conversion |
 | Gemma 3 4B | safetensors (mmap) | 2 | ~270 | ~0.8s | ~8.3GB | Zero-copy where possible |
 | Llama 3 8B | safetensors | 4 | ~290 | ~4s | ~32GB | f16 → f32 |
-| Gemma 3 4B | GGUF Q4_K | 1 | ~270 | ~3s | ~16.6GB | Dequant Q4_K → f32 |
 
 ### Where Time Goes
 
@@ -20,7 +19,6 @@ This crate is not compute-bound — it describes models and loads weights. Perfo
 | dtype conversion (f16→f32) | 70% | Vectorized but still touches every byte |
 | Prefix stripping + key mapping | 1% | String operations on ~270 keys |
 | Architecture detection | <1% | JSON parse + match |
-| GGUF dequantization | 80% | Block-by-block decode (when using GGUF) |
 
 ### Memory: drop_ffn_weights
 

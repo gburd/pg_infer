@@ -14,9 +14,9 @@ use crate::registry;
 /// SELECT * FROM infer('Product category:', top => 3, model => 'gemma4b');
 /// ```
 #[pg_extern]
-#[tracing::instrument(skip_all, fields(prompt_len = prompt.len(), top_k = top, model = model.unwrap_or("default")))]
+#[tracing::instrument(skip_all, fields(top_k = top, model = model.unwrap_or("default")))]
 fn infer(
-    prompt: &str,
+    prompt: Option<&str>,
     top: default!(Option<i32>, "NULL"),
     model: default!(Option<&str>, "NULL"),
 ) -> Result<
@@ -30,6 +30,9 @@ fn infer(
     >,
     Box<dyn std::error::Error>,
 > {
+    let Some(prompt) = prompt else {
+        return Ok(TableIterator::new(Vec::new()));
+    };
     let model_name = registry::resolve_model_name(model)?;
     let top_k = crate::helpers::row_limit(top, 5)?;
 

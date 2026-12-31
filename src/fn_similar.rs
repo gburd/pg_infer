@@ -78,12 +78,15 @@ fn similar_to(
 ///   ORDER BY score DESC LIMIT 5;
 /// ```
 #[pg_extern(stable, parallel_safe)]
-#[tracing::instrument(skip_all, fields(num_candidates = candidates.len(), query = query, model = model.unwrap_or("default")))]
+#[tracing::instrument(skip_all, fields(model = model.unwrap_or("default")))]
 fn similar_to_many(
-    candidates: Vec<Option<String>>,
-    query: &str,
+    candidates: Option<Vec<Option<String>>>,
+    query: Option<&str>,
     model: default!(Option<&str>, "NULL"),
-) -> Result<Vec<Option<f64>>, Box<dyn std::error::Error>> {
+) -> Result<Option<Vec<Option<f64>>>, Box<dyn std::error::Error>> {
+    let (Some(candidates), Some(query)) = (candidates, query) else {
+        return Ok(None);
+    };
     let model_name = registry::resolve_model_name(model)?;
 
     // NULL candidates get NULL scores; keep positional correspondence so
@@ -114,7 +117,7 @@ fn similar_to_many(
             out.push(score_iter.next());
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Gate features kept per layer when comparing two texts.
@@ -139,8 +142,9 @@ pub(crate) fn activations(
     let num_layers = handle.config.num_layers;
     let max_layers = crate::gucs::similarity_max_layers();
     let sampled: Vec<usize> = if max_layers > 0 && num_layers > max_layers {
-        let step = num_layers / max_layers;
-        (0..num_layers).step_by(step).take(max_layers).collect()
+        (0..max_layers)
+            .map(|i| i * num_layers / max_layers)
+            .collect()
     } else {
         (0..num_layers).collect()
     };

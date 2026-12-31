@@ -19,7 +19,7 @@ use crate::registry;
 /// ```
 #[pg_extern(stable, parallel_safe)]
 fn nearest_to(
-    entity: &str,
+    entity: Option<&str>,
     layer: i32,
     top: default!(Option<i32>, "NULL"),
     model: default!(Option<&str>, "NULL"),
@@ -35,6 +35,9 @@ fn nearest_to(
     >,
     Box<dyn std::error::Error>,
 > {
+    let Some(entity) = entity else {
+        return Ok(TableIterator::new(Vec::new()));
+    };
     let model_name = registry::resolve_model_name(model)?;
     let top_k = helpers::row_limit(top, 20)?;
     let layer_idx = layer as usize;

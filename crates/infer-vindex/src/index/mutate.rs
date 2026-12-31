@@ -102,28 +102,15 @@ impl VectorIndex {
 
     /// Copy a layer's gate vectors from mmap to heap (for mutation).
     fn promote_layer_to_heap(&mut self, layer: usize) {
-        if let Some(ref mmap) = self.gate_mmap_bytes {
-            if let Some(slice) = self.gate_mmap_slices.get(layer) {
-                if slice.num_features > 0 {
-                    let bpf = crate::config::dtype::bytes_per_float(self.gate_mmap_dtype);
-                    let byte_offset = slice.float_offset * bpf;
-                    let byte_count = slice.num_features * self.hidden_size * bpf;
-                    let byte_end = byte_offset + byte_count;
-                    if byte_end <= mmap.len() {
-                        let raw = &mmap[byte_offset..byte_end];
-                        let floats = crate::config::dtype::decode_floats(raw, self.gate_mmap_dtype);
-                        let matrix = ndarray::Array2::from_shape_vec(
-                            (slice.num_features, self.hidden_size),
-                            floats,
-                        )
-                        .unwrap();
-                        while self.gate_vectors.len() <= layer {
-                            self.gate_vectors.push(None);
-                        }
-                        self.gate_vectors[layer] = Some(matrix);
-                    }
-                }
+        let Some(gate) = self.resolve_gate(layer) else {
+            return;
+        };
+        let shape = (gate.num_features, self.hidden_size);
+        if let Ok(matrix) = ndarray::Array2::from_shape_vec(shape, gate.data) {
+            if self.gate_vectors.len() <= layer {
+                self.gate_vectors.resize(layer + 1, None);
             }
+            self.gate_vectors[layer] = Some(matrix);
         }
     }
 
@@ -278,43 +265,8 @@ impl VectorIndex {
         let mut offset: u64 = 0;
 
         for layer in 0..self.num_layers {
-            // Try heap first (may have promoted layers), then mmap
-            let data: Option<Vec<f32>> = if let Some(Some(ref matrix)) =
-                self.gate_vectors.get(layer)
-            {
-                Some(
-                    matrix
-                        .as_slice()
-                        .ok_or_else(|| VindexError::Parse("gate vectors not contiguous".into()))?
-                        .to_vec(),
-                )
-            } else if let Some(ref mmap) = self.gate_mmap_bytes {
-                if let Some(slice) = self.gate_mmap_slices.get(layer) {
-                    if slice.num_features > 0 {
-                        let bpf = crate::config::dtype::bytes_per_float(self.gate_mmap_dtype);
-                        let byte_offset = slice.float_offset * bpf;
-                        let byte_count = slice.num_features * self.hidden_size * bpf;
-                        let byte_end = byte_offset + byte_count;
-                        if byte_end <= mmap.len() {
-                            Some(crate::config::dtype::decode_floats(
-                                &mmap[byte_offset..byte_end],
-                                self.gate_mmap_dtype,
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if let Some(ref data) = data {
-                let num_features = data.len() / self.hidden_size;
+            if let Some(gate) = self.resolve_gate(layer) {
+                let data = &gate.data;
                 let bytes: &[u8] = unsafe {
                     std::slice::from_raw_parts(
                         data.as_ptr() as *const u8,
@@ -326,7 +278,7 @@ impl VectorIndex {
                 let length = bytes.len() as u64;
                 layer_infos.push(crate::config::VindexLayerInfo {
                     layer,
-                    num_features,
+                    num_features: gate.num_features,
                     offset,
                     length,
                     num_experts: None,

@@ -5,7 +5,6 @@
 - 146 tests passing, 0 build warnings
 - 3 storage formats: f32, Q8, Q4_K/Q6_K (Ollama-compatible)
 - Mmap zero-copy with adaptive residency
-- HNSW graph index for sub-linear KNN
 - Patch system for editable knowledge
 
 ## P0: Support Cached Layer Decode
@@ -78,7 +77,6 @@ Add new layers/features to an existing vindex without full rebuild.
 | F16 storage + decode cache | 2026-03 | 2x smaller gate vectors |
 | Interleaved layout (gate\|up\|down packed) | 2026-04 | Reduced TLB thrash |
 | Q4_0 gate vectors + interleaved | 2026-04 | 7x smaller gates |
-| HNSW graph index | 2026-04 | Sub-linear KNN |
 | Adaptive residency (pin/evict) | 2026-04 | Memory budget management |
 | Patch system (PatchedVindex) | 2026-04 | Editable knowledge |
 | MoE expert routing | 2026-04 | Mixtral/DeepSeek support |

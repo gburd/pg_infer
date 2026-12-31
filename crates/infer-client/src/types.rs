@@ -6,6 +6,10 @@
 
 use serde::Deserialize;
 
+/// More layers than any model has.  Callers allocate one entry per layer, and
+/// a failed allocation would abort the PostgreSQL backend.
+pub const MAX_LAYERS: usize = 4096;
+
 // ── /v1/stats ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
@@ -152,6 +156,12 @@ where
 {
     let mut v = Vec::<RelationSummary>::deserialize(d)?;
     for r in &mut v {
+        if r.max_layer > MAX_LAYERS {
+            return Err(serde::de::Error::custom(format!(
+                "relation '{}' claims layer {}",
+                r.token, r.max_layer
+            )));
+        }
         r.normalize();
     }
     Ok(v)

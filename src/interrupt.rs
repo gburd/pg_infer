@@ -11,9 +11,9 @@
 //! to [`infer_client::CancellableClient::get_json_with_tick`] et al.  It is
 //! called roughly every 50 ms while the HTTP future is in flight:
 //!
-//! 1. If `InterruptPending` is clear, return `Ok(())` so the client keeps
-//!    waiting.
-//! 2. If it is set, return `Err(ClientError::Cancelled)`.  The client will
+//! 1. If no cancel is pending, serve any other interrupt and return `Ok(())`
+//!    so the client keeps waiting.
+//! 2. If one is, return `Err(ClientError::Cancelled)`.  The client will
 //!    flip the `CancelToken`, the in-flight tokio future will unwind at
 //!    its next `await`, and control returns to pg_infer.
 //! 3. pg_infer then calls [`raise_if_pending`], which invokes
@@ -27,18 +27,26 @@
 
 use infer_client::ClientError;
 
-/// Non-longjmping check: `Ok(())` if no interrupt is pending, else
-/// `Err(Cancelled)`.  Safe to call from any context where reading a
-/// `sig_atomic_t` is safe (i.e., anywhere).
+/// Called about every 50 ms while a request is in flight, on the backend's
+/// main thread.  `Err(Cancelled)` aborts the request.
+///
+/// `InterruptPending` alone does not mean cancel: PostgreSQL also sets it for
+/// parallel-worker messages, procsignal barriers, and more.  Those are served
+/// here, so that a slow server does not hold up whoever sent them.
 pub fn pg_interrupt_tick() -> Result<(), ClientError> {
-    // SAFETY: `InterruptPending` is a `sig_atomic_t` set from the signal
-    // handler.  A plain volatile read is the entire protocol.
-    let pending = unsafe { pgrx::pg_sys::InterruptPending };
-    if pending != 0 {
-        Err(ClientError::Cancelled)
-    } else {
-        Ok(())
+    use pgrx::pg_sys;
+    // SAFETY: these are `sig_atomic_t` flags set by signal handlers, and
+    // `raise_if_pending()` states its own requirements.
+    unsafe {
+        if pg_sys::QueryCancelPending != 0
+            || pg_sys::ProcDiePending != 0
+            || pg_sys::TransactionTimeoutPending != 0
+        {
+            return Err(ClientError::Cancelled);
+        }
     }
+    raise_if_pending();
+    Ok(())
 }
 
 /// Invoke `pg_sys::ProcessInterrupts()` if a PG interrupt is pending.

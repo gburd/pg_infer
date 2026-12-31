@@ -47,9 +47,9 @@ fn gate_gemv_gpu(
 }
 
 /// Resolved gate matrix data — owned f32 with feature count.
-struct GateData {
-    data: Vec<f32>,
-    num_features: usize,
+pub(crate) struct GateData {
+    pub(crate) data: Vec<f32>,
+    pub(crate) num_features: usize,
 }
 
 impl GateData {
@@ -62,7 +62,7 @@ impl GateData {
 impl VectorIndex {
     /// The layer's gate matrix as owned, contiguous f32.  Copies; the scan in
     /// `gate_scores()` does not, so prefer that for a single query.
-    fn resolve_gate(&self, layer: usize) -> Option<GateData> {
+    pub(crate) fn resolve_gate(&self, layer: usize) -> Option<GateData> {
         if let Some(Some(ref matrix)) = self.gate_vectors.get(layer) {
             return Some(GateData {
                 data: matrix.as_slice()?.to_vec(),
@@ -236,7 +236,7 @@ impl VectorIndex {
         feature_set.into_iter().collect()
     }
 
-    // Feature store methods (load_down/up_features, down/up_layer_matrix, warmup)
+    // Feature store methods (load_down/up_features, down/up_layer_matrix)
     // are in feature_store.rs
 
     /// Compute gate scores for all features × all positions in one BLAS gemm.
@@ -290,6 +290,10 @@ impl VectorIndex {
         x: &Array2<f32>,
         backend: &dyn infer_compute::ComputeBackend,
     ) -> Option<Array2<f32>> {
+        // An edited layer lives on the heap; the mmap still has the old rows.
+        if matches!(self.gate_vectors.get(layer), Some(Some(_))) {
+            return None;
+        }
         // f32 mmap (zero-copy, the production path for f32 gate vectors).
         if self.gate_mmap_dtype == crate::config::dtype::StorageDtype::F32 {
             if let Some(ref mmap) = self.gate_mmap_bytes {
@@ -344,6 +348,10 @@ impl VectorIndex {
 
     /// Zero-copy batch gate scores for the f32 mmap — returns [features, seq].
     fn gate_scores_2d_fast(&self, layer: usize, x: &Array2<f32>) -> Option<Array2<f32>> {
+        // An edited layer lives on the heap; the mmap still has the old rows.
+        if matches!(self.gate_vectors.get(layer), Some(Some(_))) {
+            return None;
+        }
         // f32 mmap
         if self.gate_mmap_dtype == crate::config::dtype::StorageDtype::F32 {
             if let Some(ref mmap) = self.gate_mmap_bytes {
@@ -626,5 +634,13 @@ mod gate_scan_tests {
         let hits = mapped(&gates, StorageDtype::F32).gate_knn(0, &Array1::ones(37), 50);
         assert_eq!(hits.len(), 49);
         assert!(hits.iter().all(|(feature, _)| *feature != 3));
+    }
+
+    #[test]
+    fn batch_scores_see_an_edited_layer() {
+        let mut index = mapped(&gates(), StorageDtype::F32);
+        index.set_gate_vector(0, 4, &Array1::from_elem(37, 9.0));
+        let batch = index.gate_scores_batch(0, &Array2::ones((1, 37))).unwrap();
+        assert_eq!(batch[[0, 4]], 9.0 * 37.0);
     }
 }

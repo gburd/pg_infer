@@ -35,5 +35,5 @@ pub use types::{
     CacheStatsResponse, CapabilitiesResponse, DescribeEdge, DescribeResponse, InferPrediction,
     InferResponse, ModelsResponse, RelationSummary, RelationsResponse, SelectResponse, SelectRow,
     ServedModel, ServerStats, StatsResponse, V3KvStats, WalkHit, WalkResponse, WarmupResponse,
-    CAPABILITIES_SCHEMA,
+    CAPABILITIES_SCHEMA, MAX_LAYERS,
 };

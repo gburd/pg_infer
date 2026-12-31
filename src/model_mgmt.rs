@@ -12,7 +12,7 @@ use crate::registry;
 ///
 /// Local (mmap) registration — the default:
 /// ```sql
-/// SELECT infer_create_model('qwen05b', '/data/qwen.vindex');
+/// SELECT infer_create_model('qwen05b', 'qwen.vindex');
 /// ```
 ///
 /// Remote registration (points at a larql-server):
@@ -21,17 +21,13 @@ use crate::registry;
 /// ```
 ///
 /// `source` is either:
-/// - An absolute path to an existing `.vindex/` directory, or
-/// - A relative path resolved under `infer.data_directory`.
+/// - A vindex directory under `infer.data_directory`, relative or absolute, or
 /// - An `hf://user/repo` path, when `infer.auto_download` is on.
 #[pg_extern]
 fn infer_create_model(
     model_name: &str,
     source: &str,
-    extract_level: default!(Option<&str>, "NULL"),
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let _level = extract_level.unwrap_or("browse");
-
     let vindex_path = resolve_source(source)?;
 
     // Validate the vindex loads before persisting anything.
@@ -66,7 +62,8 @@ fn infer_create_model(
 ///
 /// The server is contacted at registration time so `/v1/stats` can be
 /// cached into `infer.models`.  Subsequent queries run against the
-/// server's shared vindex and activation cache.
+/// server.  Without `server_url`, the model follows
+/// `infer.default_server_url`.
 ///
 /// ```sql
 /// SELECT infer_create_model_remote('gemma4b', 'http://localhost:8080');
@@ -78,24 +75,38 @@ fn infer_create_model(
 #[pg_extern]
 fn infer_create_model_remote(
     model_name: &str,
-    server_url: &str,
+    server_url: default!(Option<&str>, "NULL"),
     server_model: default!(Option<&str>, "NULL"),
 ) -> Result<String, Box<dyn std::error::Error>> {
+    use crate::backend::remote::RemoteBackend;
+
+    let url = server_url
+        .map(str::to_string)
+        .or_else(gucs::default_server_url)
+        .ok_or_else(|| {
+            PgInferError::Config("pass server_url or set infer.default_server_url".into())
+        })?;
     // Probe the server.  This also validates the URL.
-    let backend = connect_remote(server_url, server_model)?;
+    let backend = RemoteBackend::connect(
+        &url,
+        server_model,
+        gucs::server_api_key()?.as_deref(),
+        gucs::remote_timeout(),
+        crate::interrupt::pg_interrupt_tick,
+    )?;
     let num_layers = backend.num_layers as i32;
     let hidden_size = backend.hidden_size as i32;
 
     upsert_registry(
         model_name,
         "",
-        server_url,
+        &url,
         "remote",
         num_layers,
         hidden_size,
         0,
         "remote",
-        Some(server_url),
+        server_url,
         server_model,
     )?;
 
@@ -103,7 +114,7 @@ fn infer_create_model_remote(
 
     Ok(format!(
         "model '{}' registered (remote={}, {} layers, hidden={})",
-        model_name, server_url, num_layers, hidden_size
+        model_name, url, num_layers, hidden_size
     ))
 }
 
@@ -300,21 +311,9 @@ fn infer_create_models_remote(
     server_url: &str,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     for name in &model_names {
-        infer_create_model_remote(name, server_url, Some(name))?;
+        infer_create_model_remote(name, Some(server_url), Some(name))?;
     }
     Ok(model_names.len() as i32)
-}
-
-fn connect_remote(
-    server_url: &str,
-    server_model: Option<&str>,
-) -> Result<crate::backend::remote::RemoteBackend, PgInferError> {
-    crate::backend::remote::RemoteBackend::connect(
-        server_url,
-        server_model,
-        gucs::server_api_key()?.as_deref(),
-        gucs::remote_timeout(),
-    )
 }
 
 /// Detect a colocated larql-server by probing well-known Unix socket paths.
@@ -366,26 +365,13 @@ fn resolve_source(source: &str) -> Result<String, PgInferError> {
         return Ok(local_path.to_string_lossy().to_string());
     }
 
-    // HuggingFace model ID (contains '/' but is not a local path).
-    if source.contains('/') && !Path::new(source).exists() {
-        return Err(PgInferError::Config(format!(
-            "Model ID '{}' requires extraction to vindex format. \
-             Use 'larql extract {}' CLI or provide a pre-built vindex via 'hf://<repo>'.",
-            source, source
-        )));
-    }
-
     let data_dir = resolve_data_directory();
-
-    let resolved = if Path::new(source).is_absolute() {
-        PathBuf::from(source)
-    } else {
-        data_dir.join(source)
-    };
-
-    let canonical = resolved.canonicalize().unwrap_or_else(|_| resolved.clone());
-
-    let canonical_data_dir = data_dir.canonicalize().unwrap_or_else(|_| data_dir.clone());
+    let missing =
+        |path: &Path, e| PgInferError::Config(format!("no vindex at {}: {e}", path.display()));
+    // An absolute source replaces data_dir here, and is checked below.
+    let path = data_dir.join(source);
+    let canonical = path.canonicalize().map_err(|e| missing(&path, e))?;
+    let canonical_data_dir = data_dir.canonicalize().map_err(|e| missing(&data_dir, e))?;
 
     if !canonical.starts_with(&canonical_data_dir) {
         return Err(PgInferError::PathNotPermitted {
@@ -401,7 +387,7 @@ fn resolve_source(source: &str) -> Result<String, PgInferError> {
 // URL of the caller's choice, so it is for whoever the owner grants it to.
 extension_sql!(
     r#"
-REVOKE EXECUTE ON FUNCTION infer_create_model(text, text, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION infer_create_model(text, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION infer_create_model_remote(text, text, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION infer_create_models_remote(text[], text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION infer_create_model_grid(text, text) FROM PUBLIC;

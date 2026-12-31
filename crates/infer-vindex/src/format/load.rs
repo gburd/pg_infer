@@ -365,7 +365,15 @@ impl EmbeddingTable {
 /// Load tokenizer from a .vindex directory.
 pub fn load_vindex_tokenizer(dir: &Path) -> Result<tokenizers::Tokenizer, VindexError> {
     let path = dir.join("tokenizer.json");
-    tokenizers::Tokenizer::from_file(&path).map_err(|e| VindexError::Parse(e.to_string()))
+    let mut tokenizer =
+        tokenizers::Tokenizer::from_file(&path).map_err(|e| VindexError::Parse(e.to_string()))?;
+    // Both settings are for batched training input.  Padding here would average
+    // pad tokens into every query, up to whatever length the file asks for.
+    tokenizer.with_padding(None);
+    tokenizer
+        .with_truncation(None)
+        .map_err(|e| VindexError::Parse(e.to_string()))?;
+    Ok(tokenizer)
 }
 
 /// Load and validate a vindex's `index.json`.
