@@ -1,299 +1,134 @@
 pg_infer
 ========
 
-Status: EXPERIMENTAL (v0.1.2-alpha)
+Status: EXPERIMENTAL (0.1.9-alpha)
 
-A PostgreSQL extension that exposes transformer model knowledge as
-SQL-queryable relations.  Built on pgrx 0.17 for PostgreSQL 18+.
+A PostgreSQL extension that exposes what a transformer language model has
+learned (feature activations, learned associations, and semantic
+relationships) as SQL-queryable relations, without running inference.  Built
+with pgrx for PostgreSQL 18 and 19.
 
-This project is in early experimental stage.  It is functional and
-tested (584 unit/integration tests, plus qualification against a real
-microsoft/bitnet-b1.58-2B-4T model -- see
-docs/src/operations/bitnet-qualification.md), but:
-
-  - The SQL API may change without notice between releases
-  - No production deployments exist yet
-  - Some compute paths require specific hardware (Apple Metal, NVIDIA CUDA)
-  - The vindex format is not yet frozen
-
-Use pg_infer if you want to explore what's possible at the intersection
-of transformer model internals and relational databases.  Do not use it
-for production workloads without accepting the risk of breaking changes.
-
-pg_infer lets you ask questions about what a language model "knows" --
-its internal feature activations, learned associations, and semantic
-relationships -- directly from SQL, without running inference.
+The SQL API may change between releases, and no production deployments exist
+yet.  Results are only as good as the model: small models such as Qwen 0.5B
+return mostly noise from describe().
 
 
 QUICK START
 -----------
 
-    -- Load a vindex (extracted model knowledge)
-    SELECT infer_create_model('qwen05b', '/data/qwen-0.5b.vindex');
-    --  infer_create_model
-    -- --------------------
-    --  qwen05b
-    -- (1 row)
+Put a vindex (a model extracted by larql) under the data directory, which is
+$PGDATA/infer unless infer.data_directory says otherwise.  Then:
 
-    -- What does the model know about France?
+    CREATE EXTENSION pg_infer;
+    SELECT infer_create_model('qwen05b', 'qwen-0.5b.vindex');
+    SET infer.default_model = 'qwen05b';
+
+    -- What does the model connect to France?
     SELECT * FROM describe('France');
-    --  relation  |   target   | confidence | layer
-    -- -----------+------------+------------+-------
-    --  capital   | Paris      |       42.7 |    18
-    --  language  | French     |       38.1 |    17
-    --  continent | Europe     |       35.4 |    16
-    --  currency  | euro       |       29.8 |    19
-    --  leader    | president  |       24.3 |    20
-    -- (5 rows)
 
-    -- How similar are two concepts?
+    -- How similar are two texts?
     SELECT similar_to('France', 'Paris');
-    --  similar_to
-    -- ------------
-    --       42.71
-    -- (1 row)
 
-    -- Trace raw feature activations
+    -- Which features does a prompt activate?
     SELECT * FROM walk('The capital of France is', top => 10);
-    --  layer | feature | activation |   concept
-    -- -------+---------+------------+-------------
-    --      0 |    1247 |      18.34 | capital
-    --      0 |     892 |      16.21 | France
-    --      5 |    3401 |      31.47 | European
-    --     12 |     467 |      44.82 | Paris
-    --     18 |    2103 |      52.19 | geography
-    -- ...
-    -- (10 rows)
 
-    -- Does the model's knowledge support this relationship?
-    SELECT implies('France', 'Paris');
-    --  implies
-    -- ---------
-    --  t
-    -- (1 row)
+    -- Does the model connect one to the other?
+    SELECT implies('France', 'Paris');       -- or: 'France' @> 'Paris'
 
-    -- ORDER BY semantic similarity (requires column index)
-    CREATE INDEX ON documents USING infer (title) WITH (model = 'qwen05b');
-    SELECT * FROM documents ORDER BY title <~> 'artificial intelligence' LIMIT 5;
-    --  id |              title               | distance
-    -- ----+----------------------------------+----------
-    --   7 | Machine Learning Fundamentals    |    0.023
-    --  12 | Deep Neural Networks             |    0.031
-    --   3 | Natural Language Processing      |    0.044
-    --  19 | Computer Vision and AI           |    0.058
-    --   1 | Introduction to Data Science     |    0.089
-    -- (5 rows)
+    -- Order rows by similarity to a phrase
+    SELECT title FROM documents
+     ORDER BY title <~> 'artificial intelligence' LIMIT 5;
+
+    -- The same for many rows against a remote model, in one batch
+    SELECT s.title, s.score
+      FROM (SELECT array_agg(title) AS titles FROM documents) a,
+           unnest(a.titles, similar_to_many(a.titles, 'artificial intelligence'))
+             AS s(title, score)
+     ORDER BY s.score DESC LIMIT 5;
+
+<~> scores every row it sees, at tens of milliseconds a row for a local
+model.  Filter first, or store the scores in a column.
 
 
-COMBINED SEARCH WITH OTHER EXTENSIONS
---------------------------------------
+FUNCTIONS
+---------
 
-pg_infer's model-knowledge similarity can be combined with PostgreSQL's
-other search extensions to build search systems that understand meaning,
-not just text patterns.
+Asking the model (model defaults to infer.default_model):
 
-    -- Setup: enable all extensions
-    CREATE EXTENSION IF NOT EXISTS pg_infer;
-    CREATE EXTENSION IF NOT EXISTS vector;       -- pgvector
-    CREATE EXTENSION IF NOT EXISTS pg_trgm;      -- trigram similarity
+    describe(entity, model, threshold)    relation, target, gate_score, layer
+    describe_many(entities[], ...)        the same, plus the entity
+    describe_layers(entity, ...)          one row per layer and feature
+    walk(prompt, top, model)              layer, feature, gate_score, concept
+    nearest_to(entity, layer, top, model) strongest features at one layer
+    similar_to(a, b, model)               float8, higher is more similar
+    similar_to_many(texts[], query, model) float8[], in input order
+    implies(subject, object, model)       boolean
+    infer(prompt, top, model)             next tokens; remote or grid only
+    infer_explain_walk, infer_show_layers, infer_show_features,
+    infer_show_relations, infer_diff      model inspection
 
-    -- A papers table with text, embeddings, and infer index
-    CREATE TABLE papers (
-        id     serial PRIMARY KEY,
-        title  text NOT NULL,
-        body   text NOT NULL,
-        embed  vector(384)     -- sentence-transformer embedding
-    );
+Managing models:
 
-    -- Create indexes for each search signal
-    CREATE INDEX ON papers USING infer (title) WITH (model = 'qwen05b');
-    CREATE INDEX ON papers USING gin (body gin_trgm_ops);
-    CREATE INDEX ON papers USING ivfflat (embed vector_cosine_ops);
-    CREATE INDEX ON papers USING gin (to_tsvector('english', body));
+    infer_create_model(name, source)
+    infer_create_model_remote(name, server_url, server_model)
+    infer_create_models_remote(names[], server_url)
+    infer_create_model_grid(name, model_id)
+    infer_drop_model(name)
+    infer_models(), infer_stats(), infer_server_stats(model),
+    infer_warmup(model, layers), infer_detect_server()
 
-    -- Multi-signal ranked search: combine model knowledge, vector
-    -- similarity, full-text relevance, and fuzzy matching
-    --
-    -- This query is impossible without pg_infer: it finds papers
-    -- where the model "knows" the title is related to the query,
-    -- even when no keywords overlap.  "neural architecture search"
-    -- matches "AutoML for Deep Networks" because the model learned
-    -- that relationship -- no keyword, embedding, or trigram method
-    -- can discover this from text alone.
-    WITH candidates AS (
-        SELECT id, title, body,
-               title <~> 'neural architecture search'  AS infer_dist,
-               embed <=> '[0.1, 0.2, ...]'::vector     AS vec_dist,
-               similarity(title, 'neural architecture') AS trgm_score,
-               ts_rank(to_tsvector('english', body),
-                       plainto_tsquery('neural architecture')) AS ts_rank
-        FROM papers
-        WHERE to_tsvector('english', body) @@ plainto_tsquery('neural architecture')
-           OR title % 'neural architecture'
-        LIMIT 100
-    )
-    SELECT id, title,
-           (0.4 * (1 - infer_dist) +
-            0.3 * (1 - vec_dist) +
-            0.2 * trgm_score +
-            0.1 * ts_rank) AS combined_score
-    FROM candidates
-    ORDER BY combined_score DESC
-    LIMIT 10;
-    --  id |                title                 | combined_score
-    -- ----+--------------------------------------+----------------
-    --  42 | AutoML for Deep Networks             |          0.847
-    --  17 | Efficient Neural Architecture Search |          0.831
-    --  91 | Hyperparameter Optimization Survey   |          0.724
-    --   8 | Meta-Learning and Model Selection    |          0.698
-    --  55 | Transformer Architecture Innovations |          0.672
-    -- (5 rows)
+gate_score is an unnormalised dot product, not a probability.  Its scale
+depends on the model, so do not carry a threshold from one to another.
 
 
-SQL FUNCTIONS
--------------
+PERMISSIONS
+-----------
 
-walk(prompt, top, model)
-    Trace gate activations across all layers for a prompt.
-    Returns: layer, feature, activation, concept
+The five functions that register or drop models make the server read files,
+download, or connect to a URL, so only the extension owner may call them.  To let a role
+query models:
 
-describe(entity, model, threshold)
-    Return knowledge edges the model has about an entity.
-    Returns: relation, target, confidence, layer
-
-similar_to(a, b, model)
-    Semantic similarity score between two texts.
-    Returns: float8 (higher = more similar)
-
-implies(subject, object, model)
-    Test whether the model's knowledge supports a directional
-    relationship from subject to object.
-    Returns: boolean
-
-infer(prompt, top, model)
-    Full forward-pass prediction (requires --features inference).
-    Returns: token, probability, rank
-
-infer_distance(a, b)
-    Distance function for the <~> operator (lower = more similar).
-    Returns: float8
-
-infer_create_model(name, source, extract_level)
-    Register a model from a vindex directory or HuggingFace URI.
-
-infer_drop_model(name)
-    Remove a model registration.
-
-infer_models()
-    List all registered models.
+    GRANT USAGE ON SCHEMA infer TO app;
+    GRANT SELECT ON infer.models TO app;
 
 
-GUC PARAMETERS
---------------
+BACKENDS
+--------
 
-infer.default_model        Default model for query functions (text)
-infer.data_directory       Base directory for vindex files (text, default: 'infer')
-infer.max_memory           Max memory per backend in MB (int, default: 8192)
-infer.auto_download        Allow HuggingFace downloads (bool, default: on)
-infer.gate_threshold       Gate score threshold (float, 0 = adaptive)
-infer.describe_top_k       Features per layer for describe (int, default: 20)
-infer.walk_embed_mode      Embedding mode for walk: 'average' or 'last'
+    local   Each PostgreSQL session maps the vindex and scans it itself.
+    remote  A larql-server holds the model; sessions are HTTP clients over
+            TCP or a Unix socket.
+    grid    Round-robin over several larql-servers that hold the same model.
 
+        SELECT infer_create_model_remote('m', 'uds:///run/larql.sock');
+        SELECT infer_create_model_remote('m', 'https://models:8080',
+                                         server_model => 'qwen-0.5b');
 
-INDEX ACCESS METHOD
--------------------
-
-pg_infer provides a custom index AM ("infer") with two modes:
-
-Model index:  Stores the full vindex data in WAL-logged PG pages.
-    CREATE INDEX name ON infer._models USING infer (name)
-        WITH (source = '/path/to/model.vindex');
-
-Column index: Enables ORDER BY <~> queries on text columns.
-    CREATE INDEX ON table USING infer (column)
-        WITH (model = 'model_name');
+For a server started with --api-key, put the key in a file that PostgreSQL
+can read and name it in infer.server_api_key_file.
 
 
 BUILDING
 --------
 
-Requires: Rust nightly, pgrx 0.17, PostgreSQL 18+, OpenSSL, openblas.
+Requires Rust 1.96 or later, cargo-pgrx 0.19.4, PostgreSQL 18 or 19, clang,
+and OpenBLAS.
 
-    cd pg_infer
-    cargo pgrx run pg18        # start PG with extension loaded
-    cargo pgrx test pg18       # run integration tests
+    cargo install cargo-pgrx --version 0.19.4 --locked
+    cargo pgrx init --pg18 $(which pg_config)
+    cargo pgrx install --release
+    cargo pgrx test pg18
 
-See CLAUDE.md for exact build environment variables needed on
-systems with Nix compiler wrappers.
-
-
-STORAGE
--------
-
-Model data is stored in standard 8KB PostgreSQL pages using
-GenericXLog for WAL logging.  Page types:
-
-    Meta       - model metadata (name, dimensions, configuration)
-    LayerDir   - per-layer block ranges for gate vectors
-    Gate       - f16 gate activation vectors
-    Embed      - token embedding vectors
-    DownMeta   - feature metadata (labels, top tokens)
-    Blob       - tokenizer data
-
-The OS kernel shares mmap pages across backends that access the
-same model, so memory overhead per-connection is minimal.
-
-
-DEPLOYMENT BACKENDS
--------------------
-
-pg_infer supports two per-model storage/execution backends:
-
-    local  - mmap the vindex directly in each PostgreSQL backend.
-             Simple but does not share the f16 decode cache across
-             connections.
-
-    remote - talk to a colocated or networked `larql-server` process
-             over HTTP/2 or a Unix domain socket.  One copy of the
-             model per host, shared activation cache across every PG
-             backend, and optional layer-sharding via `larql-router`.
-
-Register a remote model with:
-
-    SELECT infer_create_model_remote('m', 'uds:///run/larql.sock');
-    -- or:
-    SELECT infer_create_model_remote('m', 'http://server:8080');
-
-In-flight remote calls respond to pg_cancel_backend(...) within ~100ms
-via a polling bridge to PostgreSQL's InterruptPending flag.
-
-See docs/REMOTE_BACKEND.md for the full walkthrough, GUCs, pgbench
-scripts, and expected throughput numbers.
-
-
-DEPENDENCIES
-------------
-
-pg_infer includes its computational crates as workspace members
-under crates/:
-
-    infer-vindex    VectorIndex loading, gate KNN, tokenizer
-    infer-compute   Linear algebra (BLAS-backed)
-    infer-models    Model configuration and metadata
-    infer-core      Core graph engine
-    infer-inference (optional) Full forward-pass inference
+Each release also has prebuilt binaries for x86_64 Linux.  The manual is in
+docs/src, starting with introduction.md.
 
 
 INSPIRED BY
 -----------
 
-pg_infer builds on work from the LARQL project by Chris Hay
-(github.com/chrishayuk/chuk-larql-rs).  LARQL pioneered the idea of
-making transformer model internals queryable -- extracting gate vectors,
-feature activations, and learned associations into a format that can
-be explored interactively.  The vindex format, gate KNN algorithm,
-and feature labeling pipeline all originate from LARQL.  Thank you
-Chris for the foundational work that made this possible.
+pg_infer builds on LARQL by Chris Hay (github.com/chrishayuk/larql).  The
+vindex format, the gate KNN algorithm, and the feature labeling pipeline all
+come from LARQL.  Thank you, Chris.
 
 
 LICENSE

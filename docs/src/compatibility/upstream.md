@@ -146,7 +146,6 @@ back to a 404 probe otherwise:
 | Endpoint | Status | Replacement |
 |----------|--------|-------------|
 | `/v1/cache/stats` | never upstream | **now used**: `GET /v1/stats` -> `server.v3_kv` (`hits`, `misses`, `entries`), `uptime_secs`, `requests_served` |
-| `/v1/rank` | never upstream | falls back to batch walks + local sort |
 | `/v1/features` | never upstream | none; feature introspection needs a local vindex |
 | `/v1/layers` | never upstream | derived from `/v1/stats` |
 
@@ -196,7 +195,7 @@ A refusal is cheap; a confident wrong answer is not.
 
 | pg_infer version | larql commit | Server API | Vindex format |
 |-----------------|--------------|------------|---------------|
-| 0.1.8-alpha | 3b5dd3d2+ | /v1 JSON | VINDEX2 (schema 1--2, Q4_K/Q6_K) |
+| 0.1.9-alpha | 3b5dd3d2+ | /v1 JSON | VINDEX2 (schema 1--2) |
 
 ## Sync Procedure
 
@@ -220,7 +219,6 @@ A refusal is cheap; a confident wrong answer is not.
 
 | Area | pg_infer | larql | Notes |
 |------|----------|-------|-------|
-| Embedding server | Built-in `embed()` | `POST /v1/embed` | Remote backend now uses it (`/v1/token/encode` then `/v1/embed`, mean-pooled to match the local backend) |
 | VindexPatch | Not integrated | Full CRUD via `/v1/patches` | Future work |
 | Grid discovery | HTTP `/v1/models` poll | Router proxies `/v1/walk-ffn` itself | See below |
 | Predicate pushdown | `infer_show_features` pushes layer/filter/min_score/limit to `POST /v1/select` | `POST /v1/select` | `describe()` still uses `/v1/describe` (gate-KNN, different query) |
@@ -255,9 +253,9 @@ pre-capabilities server offers, and being wrong there fails safe: a
 misclassified error degrades an optional feature rather than corrupting a
 result.
 
-Concretely, `/v1/cache/stats` and `/v1/rank` have never existed upstream,
-so against a capability-reporting server they now cost **zero** requests
-instead of a guaranteed 404 per call.
+Concretely, `/v1/cache/stats` has never existed upstream, so against a
+capability-reporting server it costs **zero** requests instead of a
+guaranteed 404 per call.
 
 ### `/v1/select`: Schema and Handler Disagree
 

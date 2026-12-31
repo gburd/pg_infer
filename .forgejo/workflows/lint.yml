@@ -48,3 +48,6 @@ jobs:
 
       - name: Clippy (pg_infer extension)
         run: cargo clippy -p pg_infer -- -D warnings
+
+      - name: Install SQL matches the source
+        run: ci/schema.sh --check

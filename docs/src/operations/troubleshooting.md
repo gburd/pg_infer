@@ -1,153 +1,61 @@
 # Troubleshooting
 
-Common issues and fixes for pg_infer deployments.
+## Registration
 
-## Remote Backend Issues
+`permission denied for function infer_create_model`
+: Only the extension owner may register models.  See
+  [Permissions](../deployment/overview.md#permissions).
 
-### `connection refused` on Registration
+`path not permitted`
+: A local vindex has to be under `infer.data_directory`.
 
-The server isn't listening on the URL you passed.
+`gate_vectors.bin is N bytes but layer L ends at M`, or `down_meta.bin is truncated`
+: The copy is incomplete.  Copy the vindex again.
 
-**Fix:**
-1. Check the `larql-server` log output
-2. Verify the server is running: `curl http://localhost:8080/v1/health`
-3. Confirm the port matches what you passed to `infer_create_model_remote`
-4. For UDS: check socket permissions and that the path exists
+`has no gate vectors or no feature metadata`
+: The vindex is a slice without the files pg_infer needs, or an old one with
+  only `down_meta.jsonl`.  Extract it again.
 
-### `operation 'show_features' is not supported by the remote backend`
+`vindex format version 3 is not supported`
+: pg_infer reads VINDEX2 only.
 
-This is expected. Feature-level enumeration (`infer_show_features`,
-`infer_diff`) has no larql-server endpoint today. Register a local
-model for those queries or wait for a `/v1/features` endpoint upstream.
+## Remote servers
 
-### Query Cancellation Takes > 200 ms
+`server returned HTTP 401`
+: The server wants an API key.  Set `infer.server_api_key_file`.
 
-Your `infer.remote_timeout_ms` is shorter than the polling cadence (50 ms
-tick + 20 ms token). Lowering it doesn't help; the tick cadence is the floor.
+`the server has several models, so name one as server_model`
+: Pass `server_model`, using an id from the message.
 
-The client polls PostgreSQL's `InterruptPending` flag between 50 ms response
-waits. Cancellation latency is bounded by this interval.
+`connection refused`
+: Check that the server is up with `curl URL/v1/health`, and for a Unix socket
+  that the `postgres` user may write to it.
 
-### `response body too large`
+## Queries
 
-A `walk` returned more hits than the client's 64 MiB ceiling.
+`permission denied for schema infer`
+: Grant the role access to the registry.  See
+  [Permissions](../deployment/overview.md#permissions).
 
-**Fix:** Cap `top` on the SQL side, or raise `MAX_BODY_BYTES` in
-`crates/infer-client/src/transport.rs`.
+`describe()` returns nothing or noise
+: Look at the raw scores with `walk()`.  Small and code-focused models connect
+  little; that is the model, not a setting.
 
-## Performance Issues
+`infer() needs a remote or grid model`
+: Forward passes run on larql-server, from a vindex extracted with weights.
 
-### First `similar_to()` Takes 30+ Seconds
+`ORDER BY col <~> 'query'` is slow
+: It scores every row.  Filter first, use `similar_to_many()`, or store the
+  scores.  See [Going faster](../performance/optimization.md).
 
-**Root cause:** HNSW indexes are built lazily on first use.
+## Loading the library
 
-The first call triggers construction of HNSW graphs (one per layer), which
-dominates query time. Subsequent calls are 1000x faster because HNSW is
-cached.
+`could not load library ... libopenblas.so.0`
+: Install OpenBLAS: `libopenblas0` on Debian and Ubuntu, `openblas-serial` on Fedora.
 
-**Fix:** Enable eager HNSW build during registration:
-```sql
-SET infer.build_hnsw_on_load = true;
-SELECT infer_create_model('model', 'path.vindex');
-```
+`undefined symbol: DatumGetHeapTupleHeader`
+: The binary was built for a newer minor release of PostgreSQL.  Upgrade the
+  server, or build from source.
 
-Or switch to the [remote backend](../deployment/remote.md) which handles
-caching server-side.
-
-### OOM Killer Fires Under Load
-
-**Root cause:** Unbounded gate cache growth in local mode.
-
-With `gate_cache_max_layers = 0` (unlimited) and a 24-layer model, each
-backend can consume 24 * 112 MB = ~2.7 GB of decoded gates alone.
-
-**Fix:**
-```sql
--- Bound the per-backend gate cache:
-ALTER SYSTEM SET infer.gate_cache_max_layers = 4;
-SELECT pg_reload_conf();
-```
-
-Or switch to the remote backend for production workloads.
-
-### `ORDER BY <~>` Scans Are Very Slow
-
-The custom access method performs one `similar_to` per candidate row. For
-large tables, this is expensive.
-
-**Fix:**
-1. Pre-filter aggressively with `WHERE` clauses to reduce candidates
-2. Use `LIMIT` to bound the scan
-3. Enable HNSW: `SET infer.use_hnsw = true;`
-4. Increase oversampling for accuracy: `SET infer.rerank_oversampling = 4;`
-
-## Model Loading Issues
-
-### `infer_create_model` Returns Error
-
-Common causes:
-- Vindex path doesn't exist or PostgreSQL can't read it
-- Vindex is in an unsupported format (only v1 Q4_K/Q6_K supported)
-- `infer.data_directory` is misconfigured
-
-**Fix:** Check the path is accessible:
-```sh
-ls -la /var/lib/postgresql/18/data/infer/model.vindex/meta.json
-```
-
-### Model Registration Takes > 2 Minutes
-
-Expected for large models. The `CREATE INDEX` step writes vindex data into
-PostgreSQL pages through WAL:
-
-| Model Size | Expected Registration Time |
-|------------|--------------------------|
-| < 1 GB | ~20s |
-| 1-3 GB | ~60-90s |
-| > 3 GB | ~2-3 min |
-
-This is a one-time cost per model registration.
-
-## Grid Backend Issues
-
-### Grid Queries Return Errors After Server Restart
-
-After restarting a shard server, it takes up to `infer.grid_poll_interval`
-seconds (default 30s) for pg_infer to rediscover it.
-
-**Fix:** Lower the poll interval for faster recovery:
-```sql
-ALTER SYSTEM SET infer.grid_poll_interval = 10;
-SELECT pg_reload_conf();
-```
-
-### Not All Shards Appear in Route Table
-
-**Diagnosis:**
-```sh
-curl http://router-host:9090/v1/models
-```
-
-If a shard is missing:
-1. Check the shard server is running and healthy
-2. Verify the router can reach the shard (network/firewall)
-3. Check the router's `--servers` argument includes the shard URL
-
-## Extension Issues
-
-### `CREATE EXTENSION pg_infer` Fails
-
-Common causes:
-- Extension files not installed in the correct PostgreSQL lib directory
-- PostgreSQL version mismatch (requires PG18+)
-- Missing shared library dependencies
-
-**Fix:**
-```sh
-# Verify files are in place:
-ls /usr/lib/postgresql/18/lib/pg_infer.so
-ls /usr/share/postgresql/18/extension/pg_infer.control
-
-# Check library dependencies:
-ldd /usr/lib/postgresql/18/lib/pg_infer.so
-```
+`version GLIBC_... not found`
+: The release binaries need glibc 2.36 or later.  Build from source.

@@ -79,14 +79,9 @@
         buildDeps =
           with pkgs;
           [
-            # openssl: reached through native-tls via reqwest. NB the release
-            # binaries link it DYNAMICALLY, which is why a tarball built on
-            # Ubuntu will not load on Fedora -- see the compatibility chapter.
-            openssl
-            openssl.dev
-
-            # OpenBLAS backs infer-compute and infer-inference.
-            openblas
+            # The Rust bindings pass 32-bit integers.  Plain `openblas` is the
+            # 64-bit-integer build here, and calling it crashes.
+            openblasCompat
 
             # oniguruma: onig_sys, reached through `tokenizers`. Its build.rs
             # looks the library up with pkg-config and vendors nothing, so
@@ -117,9 +112,7 @@
           );
 
         commonEnv = {
-          OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
-          OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
-          OPENBLAS_LIB_DIR = "${pkgs.openblas}/lib";
+          OPENBLAS_LIB_DIR = "${pkgs.openblasCompat}/lib";
           LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
         };
 
@@ -149,10 +142,6 @@
                   p.dev # headers and pgxs, for the -sys crates
                 ]) (lib.attrValues postgresqlVersions);
 
-              # Which server bare `pg_config` resolves to. Set as a
-              # derivation attribute rather than in shellHook, because
-              # `nix develop --command` does not run shellHook and would
-              # otherwise see a different default than an interactive shell.
               shellHook = ''
                 # Banner on STDERR, not stdout. A shellHook that prints to
                 # stdout corrupts every `$(nix develop --command ...)`
@@ -214,8 +203,6 @@
           nativeBuildInputs = nativeDeps;
           buildInputs = buildDeps;
           inherit (commonEnv)
-            OPENSSL_LIB_DIR
-            OPENSSL_INCLUDE_DIR
             OPENBLAS_LIB_DIR
             LIBCLANG_PATH
             ;

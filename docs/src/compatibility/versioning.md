@@ -20,7 +20,46 @@ less formally -- "the SQL API and the vindex format may change between
 releases".  Once the first non-alpha release lands, a column rename becomes
 a major bump like any other signature change.
 
-Current version: **0.1.8-alpha**
+Current version: **0.1.9-alpha**
+
+### Index removed, registration restricted (0.1.9-alpha)
+
+Upgrade from any earlier version: 0.1.8-alpha and before let any database user
+crash the server.
+
+Removed:
+
+- The `infer` index access method.  Scanning an index crashed the server, and
+  with that fixed it still returned wrong rows for partial, expression, and
+  NULL cases.  It never made a query faster, because it scored every row.
+  Drop these indexes _before_ installing this version; see
+  [Upgrading](#upgrading-pg_infer-extension-only).  `ORDER BY col <~> 'x'` still
+  works without one.
+- Local `infer()`, which never worked.  Use a remote or grid model.
+- The settings `infer.use_hnsw`, `infer.hnsw_ef_search`,
+  `infer.build_hnsw_on_load`, `infer.am_hnsw_ef_search`,
+  `infer.rerank_oversampling`, `infer.warmup_on_load`,
+  `infer.gate_cache_max_layers`, and `infer.default_backend`.
+
+Changed:
+
+- Only the extension owner may register or drop models.  Grant `EXECUTE` to
+  others deliberately.
+- `infer.gate_threshold` defaults to 0 (adaptive) instead of 5.0, so
+  `describe()` returns more rows on large models and stops returning none on
+  small ones.  `SET infer.gate_threshold = 5` restores the old behaviour.
+- `infer_create_models_remote()` registers each name as the model of that id on
+  the server.  It used to point every name at the same model.
+- Damaged vindexes are refused at registration instead of returning no rows.
+- A failed row fails `similar_to_many()` instead of scoring 0.
+- `top` below 1 is an error.
+- NULL inputs to query functions give NULL, or no rows, instead of an error.
+- A model that another session replaces or drops changes in every session.
+- `infer_create_model()` lost its third argument, which did nothing.
+- `/tmp/larql.sock` is no longer auto-detected.
+
+New: `server_model` on `infer_create_model_remote()`,
+`infer.server_api_key_file`, and `pg_dump` support for registered models.
 
 ### Prebuilt binaries for both majors (0.1.7-alpha)
 
@@ -38,35 +77,13 @@ Each unpacks to `lib/` and `share/extension/` with an `INSTALL.md`.  Pick
 the tarball matching your server's major: a pgrx extension is bound to the
 major it was compiled against.
 
-**Glibc and OpenSSL caveat.**  These are built on `ubuntu-latest`, and the
-`.so` links `libssl`/`libcrypto` dynamically (`native-tls`, reached through
-`reqwest`).  It therefore needs an OpenSSL 3.x exporting the same symbols
-Ubuntu's does.  Debian and Ubuntu are fine.  **Fedora is not**: its OpenSSL
-drops ciphers Ubuntu exports, and `CREATE EXTENSION` fails with
+The 0.1.7-alpha and 0.1.8-alpha binaries load on Debian 13, but not on
+Ubuntu 24.04, Debian 12, or Fedora.  From 0.1.9-alpha they are built on
+Debian 12 without OpenSSL, and need glibc 2.36 or later and `libopenblas.so.0`.
 
-```
-could not load library ".../pg_infer.so": undefined symbol: EVP_sm4_cfb128
-```
-
-That is a distro ABI mismatch, not a pg_infer fault -- the same source
-builds and loads cleanly on Fedora when compiled there.  On any distro the
-prebuilt binary rejects, build from source:
-
-```sh
-cargo install cargo-pgrx --version 0.19.4 --locked
-cargo pgrx install --release
-```
-
-Two bugs had to be fixed for the 19 leg to work at all, and both would have
-produced a plausible-looking release:
-
-- The pg_config lookup globbed `$HOME/.pgrx/<major>.*`, which matches
-  `18.7` but not `19rc2` -- pgrx names the directory after whatever it
-  installed, and its PG19 tarball is still a release candidate.  The glob
-  now anchors on the major alone.
-- The packaging step ended in `cp -r ... || true`, so a wrong path shipped
-  an EMPTY tarball and the job still passed.  It now fails if the source
-  directory is missing or if no `pg_infer.so` lands in the artifact.
+A binary also needs at least the PostgreSQL minor release it was built with,
+which its `INSTALL.md` names: 18.7 and 19.0 for this release.  On 18.6 it fails
+with `undefined symbol: DatumGetHeapTupleHeader`, a function 18.7 added.
 
 ### Changed similarity scale (0.1.6-alpha)
 
@@ -75,8 +92,7 @@ them: the strongest shared gate activation when the two inputs activated a
 feature in common, and otherwise the embedding cosine times 10.  Because a
 cosine of 0.95 scored 9.5, it outranked a real-but-weak gate activation of
 3.0 -- so **which branch fired, rather than how similar the texts were,
-decided the ranking**, including through the `<~>` operator and the index
-access method.
+decided the ranking**, including through the `<~>` operator.
 
 The no-shared-feature case now returns `cosine - 1.0`, in `[-2, 0]`:
 
@@ -184,7 +200,7 @@ required fields cause a parse error surfaced as a SQL `ERROR`.
 
 | pg_infer | PostgreSQL | larql-server | Vindex Format | Rust Toolchain |
 |----------|------------|--------------|---------------|----------------|
-| 0.1.8-alpha | 18, 19 | 3b5dd3d2+ (2026-11-18) | VINDEX2 schema 1--2 (Q4_K/Q6_K) | 1.80+ |
+| 0.1.9-alpha | 18, 19 | 3b5dd3d2+ (2026-11-18) | VINDEX2 schema 1--2 | 1.96+ |
 
 ### PostgreSQL 19
 
@@ -224,32 +240,12 @@ together (the shell prints the exact command).  Note nixpkgs strips the
 `postgresql_NN.pg_config` package, which is what the flake puts on PATH;
 the server outputs alone give you `initdb` and `psql` but no `pg_config`.
 
-pg_infer's own verification does exactly that, and additionally configures
-PostgreSQL with `--enable-cassert`, which is how the missing `amvalidate`
-callback was caught: an assert-disabled build silently tolerates the NULL
-that PG19's new assertions exist to find.
-
-Two PG19 source changes reach an index access method, and pg_infer handles
-both without a behaviour change:
-
-- `table_beginscan()` takes a new trailing `flags` bitmask.  It is OR'd on
-  top of the internal defaults earlier versions always applied
-  (`SO_TYPE_SEQSCAN | SO_ALLOW_STRAT | SO_ALLOW_SYNC | SO_ALLOW_PAGEMODE`),
-  so passing 0 requests exactly the PG18 behaviour.
-- `BUFFER_LOCK_*` became a `BufferLockMode` enum over `c_uint`, where it
-  had been plain `#define`s reaching `LockBuffer()` as a signed `c_int`.
-  The eight call sites go through `am_pages::lock_buffer()`, which casts to
-  the parameter's own type and so compiles on both.  The values are
-  unchanged.
-
-This also required pgrx 0.17 -> 0.19.4: 0.17 has no `pg19` feature at all.
-pgrx 0.19 drops the `pgrx_embed!` macro and the `src/bin/pgrx_embed.rs`
-binary that called it, so that file is gone.
+Release binaries for 19 are built against 19.0 from apt.postgresql.org.
 
 ### Vindex Format Versions
 
-- **VINDEX2, `index.json` schema 1--2**: gate vectors in f16, Q4_K or Q6_K.
-  Feature metadata as JSON. FFN weights as raw binary slices. The only
+- **VINDEX2, `index.json` schema 1--2**: gate vectors in f32, f16, or Q4_K.
+  Feature metadata in `down_meta.bin`. FFN weights as raw binary slices. The only
   generation pg_infer reads.
 - **VINDEX3, schema 3+**: refused by `VindexConfig::validate_supported()`
   with an explicit error, not attempted. It is a different container
@@ -263,23 +259,24 @@ binary that called it, so that file is gone.
 
 ### Upgrading pg_infer (Extension Only)
 
-No `pg_infer--<old>--<new>.sql` upgrade scripts ship yet, so
-`ALTER EXTENSION pg_infer UPDATE` has nothing to apply and PostgreSQL
-will refuse it ("extension has no update path"). During the alpha the
-supported path is drop and recreate:
+There are no upgrade scripts yet, so `ALTER EXTENSION pg_infer UPDATE` does not
+work.  Drop and recreate the extension instead:
 
-1. Stop active queries (or schedule during a maintenance window)
-2. Build and install: `cargo pgrx install --release`
-3. Restart PostgreSQL so the new `.so` is loaded
-4. In PostgreSQL: `DROP EXTENSION pg_infer; CREATE EXTENSION pg_infer;`
-5. Re-register models (registrations do not survive a drop):
-   `SELECT infer_create_model_remote(...)`
-6. Verify: `SELECT * FROM infer_show_models();`
+1. Coming from 0.1.8-alpha or earlier, drop every `infer` index while the old
+   library is still installed.  Without it PostgreSQL can neither query those
+   tables nor drop the indexes:
 
-This loses registered models and any index built on them, which is the
-reason it is documented as an alpha limitation rather than presented as a
-procedure. Upgrade scripts land with the first non-alpha release; until
-then a version bump is a reinstall.
+   ```sql
+   SELECT format('DROP INDEX %s;', c.oid::regclass)
+     FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+    WHERE a.amname = 'infer';
+   ```
+
+2. Save the registrations: `CREATE TABLE infer_backup AS TABLE infer.models;`
+3. Install the new version, and restart PostgreSQL.
+4. `DROP EXTENSION pg_infer; CREATE EXTENSION pg_infer;`
+5. Register the models again.
+6. Verify: `SELECT * FROM infer_models();`
 
 ### Upgrading larql-server
 
@@ -288,7 +285,7 @@ then a version bump is a reinstall.
 3. Replace the binary: `cp target/release/larql-server /usr/local/bin/`
 4. Start the new server with the same arguments
 5. Verify: `curl http://localhost:8080/v1/health`
-6. From PostgreSQL: `SELECT * FROM infer_cache_stats();`
+6. From PostgreSQL: `SELECT * FROM infer_server_stats('my_model');`
 
 ### Full Upgrade (Both Components)
 
@@ -327,9 +324,9 @@ server may fail on missing response fields.
 
 ### Vindex Format
 
-- Vindex format changes are guarded by the `meta.json` version field
-- pg_infer 1.x reads vindex format v1 only
-- A new vindex format would be supported alongside v1, not replacing it
+- Vindex format changes are guarded by the `version` field of `index.json`
+- pg_infer reads VINDEX2 only
+- A new vindex format would be supported alongside it, not replacing it
 
 ## Evolution Strategy
 

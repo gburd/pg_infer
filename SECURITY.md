@@ -1,12 +1,12 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-Please report security vulnerabilities privately via email to greg@burd.me.
-Do not open a public issue for security vulnerabilities.
+Email greg@burd.me.  Please do not open a public issue.
 
-## Supported Versions
+## Supported versions
 
-| Version | Supported |
-|---------|-----------|
-| 1.0.x   | Yes       |
+Only the latest release gets fixes.
+
+0.1.8-alpha and earlier let any database user crash the server, by registering
+a malformed model or by scanning an `infer` index.  Upgrade to 0.1.9-alpha.
